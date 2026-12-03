@@ -1,7 +1,7 @@
 import { test, expect, _electron as electron } from "@playwright/test";
 import path from "node:path";
 import os from "node:os";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, readFile, writeFile, realpath } from "node:fs/promises";
 
 test("browser preview is explicit and service settings never start recording", async ({
   page,
@@ -16,7 +16,32 @@ test("browser preview is explicit and service settings never start recording", a
   await page.getByRole("button", { name: "配置翻译服务" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await expect(page.getByRole("button", { name: "保存设置" })).toBeDisabled();
+  await page.getByLabel("职业 / 专业（可选）").selectOption("academic");
+  await expect(page.getByLabel("专业术语（可选）")).toHaveValue(/thesis/);
+  await page.getByLabel("职业 / 专业（可选）").selectOption("visual");
+  await expect(page.getByText("本地专业词库")).toBeVisible();
+  await expect(page.getByLabel("专业术语（可选）")).toHaveValue(/ビジュアルデザイン/);
+  await expect(page.getByLabel("专业术语（可选）")).toHaveValue(/visual communication/);
+  await page.getByLabel("职业 / 专业（可选）").selectOption("custom");
+  await expect(page.getByLabel("自定义职业 / 专业名称")).toBeVisible();
   await page.screenshot({ path: "test-results/settings.png" });
+  await page.getByRole("button", { name: "关闭设置" }).click();
+  await page.getByRole("button", { name: /AI 模型/ }).click();
+  await expect(page.getByRole("heading", { name: "AI 模型设置" })).toBeVisible();
+  await expect(page.getByLabel("模型厂商")).toBeVisible();
+  await expect(page.getByLabel("模型名称")).toHaveValue("qwen3.8:27b");
+  await page.getByLabel("模型厂商").selectOption("xai");
+  await expect(page.getByLabel("API Base URL")).toBeVisible();
+  await expect(page.getByLabel("API Base URL")).toHaveValue("https://api.x.ai/v1");
+  await expect(page.getByLabel("AI API Key")).toBeVisible();
+  await page.getByLabel("模型厂商").selectOption("anthropic");
+  await expect(page.getByLabel("API Base URL")).toHaveValue("https://api.anthropic.com/v1");
+  await expect(page.getByLabel("模型名称")).toHaveValue("claude-sonnet-5");
+  await page.getByLabel("模型厂商").selectOption("siliconflow");
+  await expect(page.getByLabel("API Base URL")).toHaveValue("https://api.siliconflow.cn/v1");
+  await page.getByLabel("模型厂商").selectOption("nanogpt");
+  await expect(page.getByLabel("API Base URL")).toHaveValue("https://api.nano-gpt.com/api/v1");
+  await expect(page.getByLabel("模型名称")).toHaveValue("auto-model");
   await page.getByRole("button", { name: "关闭设置" }).click();
   await page.screenshot({ path: "test-results/workspace.png" });
 });
@@ -39,6 +64,10 @@ test("stream updates retain one row and clear discards the session", async ({
         },
         pause: async () => listener({ type: "status", state: "paused" }),
         clear: async () => {},
+        askConversation: async () => ({
+          answer: "对方希望你确认修改期限。建议回答：我确认一下，明天完成可以吗？",
+          source: "当前对话", model: "qwen3.8:27b",
+        }),
       },
     });
   });
@@ -71,12 +100,15 @@ test("stream updates retain one row and clear discards the session", async ({
   await expect(rows.nth(1)).toContainText("谢谢。");
   await expect(rows.nth(1)).toContainText("识别待确认");
   await page.getByLabel("翻译方向").selectOption("zh");
-  await expect(page.locator(".column-head")).toContainText("中文原文");
-  await expect(page.locator(".column-head")).toContainText("韩语翻译");
+  await expect(page.locator(".column-head")).toContainText("自动识别语言");
+  await expect(page.locator(".column-head")).toContainText("翻译为中文");
   await expect(rows).toHaveCount(2);
-  await expect(rows.nth(0)).toContainText("韩 → 中");
+  await expect(rows.nth(0)).toContainText("原文");
   await page.getByLabel("翻译方向").selectOption("ko");
-  await expect(page.locator(".column-head")).toContainText("韩语原文");
+  await expect(page.getByLabel("翻译方向")).toHaveValue("ko");
+  await page.getByRole("button", { name: "帮我回答" }).click();
+  await expect(page.getByText(/对方希望你确认修改期限/)).toBeVisible();
+  await expect(page.getByText(/来源：当前对话/)).toBeVisible();
   await page.screenshot({ path: "test-results/subtitles.png" });
   await page.getByRole("button", { name: "清除字幕", exact: true }).click();
   await page
@@ -85,6 +117,234 @@ test("stream updates retain one row and clear discards the session", async ({
     .click();
   await expect(rows).toHaveCount(0);
   await expect(page.getByText("准备好，开始一段对话")).toBeVisible();
+});
+
+test("live assistance switches triggers and summarizes the transcript captured at each click", async ({ page }) => {
+  await page.addInitScript(() => {
+    let listener: (event: unknown) => void;
+    const answers: string[] = [];
+    const summaries: { transcript: string; mode: string }[] = [];
+    let finishSummary: () => void;
+    Object.assign(window, {
+      testEmit: (event: unknown) => listener(event),
+      answers, summaries, finishSummary: () => finishSummary(),
+      desktop: {
+        settings: async () => ({ soniox: true, secureStorage: true }),
+        onEvent: (fn: typeof listener) => { listener = fn; return () => {}; },
+        askConversation: async (_transcript: string, question: string) => {
+          answers.push(question);
+          return { answer: question, source: "当前对话", model: "测试模型" };
+        },
+        summarizeMeeting: async (transcript: string, mode: string) => {
+          summaries.push({ transcript, mode });
+          if (summaries.length === 1) await new Promise<void>((resolve) => { finishSummary = resolve; });
+          return { sections: mode === "live"
+            ? [{ title: "当前议题", items: ["样本量"] }, { title: "已确认事项", items: [] }, { title: "未回答的问题", items: [] }]
+            : [{ title: "结论", items: [] }, { title: "待办", items: [] }, { title: "反复追问", items: ["样本量"] }] };
+        },
+      },
+    });
+  });
+  await page.goto("/");
+  const emitTurn = (id: string, original: string, final = true) => page.evaluate(({ id, original, final }) => {
+    (window as any).testEmit({ type: "turn", id, original, timestamp: Date.now(), final });
+  }, { id, original, final });
+  const getAnswers = () => page.evaluate(() => (window as any).answers as string[]);
+  await page.evaluate(() => (window as any).testEmit({ type: "status", state: "listening" }));
+  const mode = page.getByLabel("回答触发方式");
+  await expect(mode).toHaveValue("manual");
+  await emitTurn("1", "样本量是多少？");
+  await expect(page.getByRole("button", { name: "帮我回答" })).toBeEnabled();
+  expect(await getAnswers()).toEqual([]);
+  await page.keyboard.press("Control+Enter");
+  await expect(page.locator(".conversation-answer")).toContainText("样本量是多少？");
+  await mode.selectOption("auto");
+  await emitTurn("2", "您好？");
+  await emitTurn("3", "然后接下来我们说一下数据。");
+  await emitTurn("4", "那对照组", false);
+  await page.getByRole("button", { name: "总结到目前为止" }).click();
+  await expect(page.getByRole("button", { name: "生成会后纪要" })).toBeDisabled();
+  expect(await getAnswers()).toEqual(["样本量是多少？"]);
+  await emitTurn("4", "那对照组的样本量呢？");
+  await expect.poll(getAnswers).toEqual(["样本量是多少？", "那对照组的样本量呢？"]);
+  await emitTurn("5", "新议题：访谈。");
+  await page.evaluate(() => (window as any).finishSummary());
+  await expect(page.getByRole("region", { name: "会议总结" })).toContainText("当前议题");
+  await page.getByRole("button", { name: "总结到目前为止" }).click();
+  await mode.selectOption("manual");
+  await emitTurn("6", "访谈时长是多少？");
+  await page.evaluate(() => (window as any).testEmit({ type: "status", state: "paused" }));
+  await page.getByRole("button", { name: "生成会后纪要" }).click();
+  await expect(page.getByRole("region", { name: "会议总结" })).toContainText("反复追问");
+
+  const summaries = await page.evaluate(() => (window as any).summaries as { transcript: string; mode: string }[]);
+  expect(summaries.map((item) => item.mode)).toEqual(["live", "live", "final"]);
+  expect(summaries[0].transcript).toContain("[未定稿] 那对照组");
+  expect(summaries[0].transcript).not.toContain("新议题：访谈");
+  expect(summaries[1].transcript).toContain("新议题：访谈");
+  expect(summaries[2].transcript).toContain("访谈时长是多少？");
+  expect(await getAnswers()).toHaveLength(2);
+});
+
+test("caption history scrolls independently while the bilingual assistant streams, follows up, and can close", async ({ page }) => {
+  await page.addInitScript(() => {
+    const listeners = new Set<(event: unknown) => void>();
+    const emit = (event: unknown) => listeners.forEach((listener) => listener(event));
+    let finish: (() => void) | undefined;
+    const requests: { question: string; history: string; id: string }[] = [];
+    const cancelled: string[] = [];
+    Object.assign(window, {
+      testEmit: emit, requests, cancelled, finishAnswer: () => finish?.(),
+      desktop: {
+        settings: async () => ({ soniox: true, secureStorage: true }),
+        onEvent: (listener: (event: unknown) => void) => { listeners.add(listener); return () => listeners.delete(listener); },
+        async askConversation(_transcript: string, question: string, _translation: string, id: string, history: string) {
+          requests.push({ question, history, id });
+          emit({ type: "answer-progress", requestId: id, answer: { ko: "표본 수는", source: "当前对话", model: "测试" } });
+          await new Promise<void>((resolve) => { finish = resolve; });
+          return { answer: "有 37 人。", ko: "37명입니다.", zh: "有 37 人。", source: "当前对话", model: "测试" };
+        },
+        async cancelAnswer(id: string) { cancelled.push(id); finish?.(); },
+      },
+    });
+  });
+  await page.goto("/");
+  await page.evaluate(() => {
+    const emit = (window as any).testEmit;
+    for (let i = 0; i < 40; i++) {
+      emit({ type: "turn", id: String(i), original: i % 2 ? `中文发言 ${i}` : `한국어 발언 ${i}`,
+        translation: i % 2 ? `한국어 번역 ${i}` : `中文翻译 ${i}`, sourceLanguage: i % 2 ? "zh" : "ko",
+        targetLanguage: i % 2 ? "ko" : "zh", timestamp: Date.now() + i * 1000, final: true });
+    }
+  });
+  const transcript = page.getByLabel("字幕时间线");
+  const rows = transcript.locator(".transcript-row");
+  await expect(rows).toHaveCount(40);
+  await expect(rows.nth(0)).toContainText("中文翻译 0");
+  await expect(rows.nth(1)).toContainText("한국어 번역 1");
+  const height = (await transcript.boundingBox())!.height;
+  expect(height).toBeGreaterThan(490);
+  await transcript.evaluate((el) => { el.scrollTop = 0; });
+  await expect(page.getByRole("button", { name: "回到最新" })).toBeVisible();
+  await page.evaluate(() => (window as any).testEmit({ type: "turn", id: "40", original: "最新发言", final: true, timestamp: Date.now() }));
+  await expect(rows).toHaveCount(41);
+  expect(await transcript.evaluate((el) => el.scrollTop)).toBe(0);
+  await page.getByRole("button", { name: "回到最新" }).click();
+  expect(await transcript.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+
+  await page.getByRole("button", { name: "AI 建议", exact: true }).click();
+  const pane = page.getByRole("complementary", { name: "AI 建议" });
+  await expect(pane.getByText("AI 建议 · 中韩双语", { exact: true })).toBeVisible();
+  const question = pane.getByLabel("输入现场问题");
+  await question.fill("样本量是多少？");
+  await question.press("Enter");
+  await expect(pane.locator('[lang="ko"]')).toHaveText("표본 수는");
+  await expect(pane.locator('[lang="zh"]')).toHaveCount(0);
+  expect((await transcript.boundingBox())!.height).toBe(height);
+  await page.evaluate(() => (window as any).finishAnswer());
+  await expect(pane.locator('[lang="zh"]')).toHaveText("有 37 人。");
+  await question.fill("那对照组呢？");
+  await pane.getByRole("button", { name: "发送" }).click();
+  await expect(pane.locator(".conversation-answer")).toHaveCount(2);
+  const requests = await page.evaluate(() => (window as any).requests);
+  expect(requests[1].history).toContain("样本量是多少？");
+  expect(requests[1].history).toContain("有 37 人。");
+  await pane.getByRole("button", { name: "关闭 AI 建议" }).click();
+  await expect(pane).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).cancelled)).toEqual([requests[1].id]);
+  expect(await page.evaluate(() => document.documentElement.scrollTop)).toBe(0);
+  await page.setViewportSize({ width: 850, height: 640 });
+  expect((await transcript.boundingBox())!.height).toBeGreaterThan(310);
+  await expect(page.getByRole("button", { name: "开始翻译", exact: true })).toBeInViewport();
+});
+
+test("the assistant divider resizes both layouts and remembers them", async ({ page }) => {
+  await page.addInitScript(() => Object.assign(window, {
+    desktop: { settings: async () => ({ soniox: true }), onEvent: () => () => {} },
+  }));
+  await page.goto("/");
+  await page.getByRole("button", { name: "AI 建议", exact: true }).click();
+  const pane = page.getByRole("complementary", { name: "AI 建议" });
+  const transcript = page.getByLabel("字幕时间线");
+  const width = (await pane.boundingBox())!.width;
+  const transcriptHeight = (await transcript.boundingBox())!.height;
+  const vertical = page.getByRole("separator", { name: "调整 AI 侧栏宽度" });
+  const rightHandle = (await vertical.boundingBox())!;
+  await page.mouse.move(rightHandle.x + rightHandle.width / 2, rightHandle.y + 80);
+  await page.mouse.down();
+  await page.mouse.move(rightHandle.x - 118, rightHandle.y + 80, { steps: 6 });
+  await page.mouse.up();
+  const widened = (await pane.boundingBox())!.width;
+  expect(widened).toBeGreaterThan(width + 85);
+  expect((await transcript.boundingBox())!.height).toBe(transcriptHeight);
+
+  await pane.getByRole("button", { name: "移到上方" }).click();
+  const horizontal = page.getByRole("separator", { name: "调整 AI 面板高度" });
+  const topHandle = (await horizontal.boundingBox())!;
+  const upperPane = (await pane.boundingBox())!;
+  expect(upperPane.y).toBeLessThan((await transcript.boundingBox())!.y);
+  await page.mouse.move(topHandle.x + 110, topHandle.y + topHandle.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(topHandle.x + 110, topHandle.y + 75, { steps: 6 });
+  await page.mouse.up();
+  const taller = (await pane.boundingBox())!.height;
+  expect(taller).toBeGreaterThan(upperPane.height + 45);
+  await horizontal.press("ArrowUp");
+  expect((await pane.boundingBox())!.height).toBeLessThan(taller);
+
+  const savedHeight = await horizontal.getAttribute("aria-valuenow");
+  await page.reload();
+  await page.getByRole("button", { name: "AI 建议", exact: true }).click();
+  await expect(horizontal).toHaveAttribute("aria-valuenow", savedHeight!);
+  await pane.getByRole("button", { name: "移到右侧" }).click();
+  expect((await pane.boundingBox())!.width).toBeCloseTo(widened);
+  await pane.getByRole("button", { name: "关闭 AI 建议" }).click();
+  await expect(vertical).toHaveCount(0);
+});
+
+test("connected local work files render structured daily content", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.assign(window, { desktop: {
+      settings: async () => ({ soniox: true, secureStorage: true, voiceprint: false, workSource: "/vault" }),
+      onEvent: () => () => {},
+      readWorkContext: async () => ({
+        folder: "/vault", source: "每日记录/2026-11-23 日报.md", modifiedAt: Date.now(),
+        sections: [
+          { title: "工作内容", content: "完成官网首页修改" },
+          { title: "阻塞/风险", content: "等待老板确认视频" },
+        ],
+        recentSources: ["每日记录/2026-11-23 日报.md"],
+      }),
+      localModelStatus: async () => ({ available: true, model: "qwen3.8:27b", message: "本地模型已就绪" }),
+      analyzeWorkContext: async () => ({
+        overview: "正在修改官网并准备视频交付。", completed: ["完成官网首页修改"],
+        decisions: [], risks: ["等待老板确认视频"], nextSteps: ["检查预览站"],
+        needsConfirmation: ["老板确认视频版本"], source: "每日记录/2026-11-23 日报.md",
+      }),
+      askWorkContext: async () => ({
+        answer: "老板希望先确认视频版本，再继续交付。", model: "qwen3.8:27b",
+        source: "每日记录/2026-11-23 日报.md",
+      }),
+      disconnectWorkSource: async () => ({ soniox: true, secureStorage: true, voiceprint: false }),
+      chooseWorkSource: async () => ({ soniox: true, secureStorage: true, voiceprint: false, workSource: "/vault" }),
+    } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /工作文件/ }).click();
+  await expect(page.getByRole("dialog")).toContainText("每日记录/2026-11-23 日报.md");
+  await expect(page.getByRole("dialog")).toContainText("完成官网首页修改");
+  await expect(page.getByRole("dialog")).toContainText("等待老板确认视频");
+  await page.getByRole("button", { name: "本地 AI 总结" }).click();
+  await expect(page.getByRole("dialog")).toContainText("正在修改官网并准备视频交付");
+  await expect(page.getByRole("dialog")).toContainText("老板确认视频版本");
+  await page.getByLabel("根据工作资料提问").fill("老板让我做什么？");
+  await page.getByRole("button", { name: "提问", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("老板希望先确认视频版本");
+  await page.getByLabel("根据工作资料提问").fill("那交付时间呢？");
+  await page.getByLabel("根据工作资料提问").press("Enter");
+  await expect(page.getByRole("dialog").locator(".conversation-answer")).toHaveCount(2);
+  await page.getByRole("button", { name: "关闭资料回答" }).click();
+  await expect(page.getByRole("dialog").locator(".conversation-answer")).toHaveCount(0);
 });
 
 test("Electron opens with sandboxed preload and denies start without consent", async () => {
@@ -96,7 +356,7 @@ test("Electron opens with sandboxed preload and denies start without consent", a
   try {
     const page = await app.firstWindow();
     await expect(
-      page.getByRole("heading", { name: "让语言，不再是距离。" }),
+      page.getByRole("heading", { name: "现场翻译" }),
     ).toBeVisible();
     const result = await page.evaluate(async () => {
       const desktop = (window as any).desktop;
@@ -118,13 +378,14 @@ test("Electron opens with sandboxed preload and denies start without consent", a
     expect(result.settings).not.toHaveProperty("sonioxKey");
     await page.getByRole("button", { name: "打开设置" }).click();
     await page.getByLabel("Soniox API Key").fill("test-not-a-real-key");
-    await page.getByLabel("岗位 / 交流背景（可选）").fill("AI 产品经理");
+    await page.getByLabel("职业 / 专业（可选）").selectOption("custom");
+    await page.getByLabel("自定义职业 / 专业名称").fill("AI 产品经理");
     await page.getByLabel("专业术语（可选）").fill("RAG，Figma");
     await page.getByRole("button", { name: "保存设置" }).click();
     await expect(page.getByRole("dialog")).not.toBeVisible();
     await page.getByRole("button", { name: "打开设置" }).click();
     await expect(page.getByLabel("Soniox API Key")).toHaveValue("");
-    await expect(page.getByLabel("岗位 / 交流背景（可选）")).toHaveValue("AI 产品经理");
+    await expect(page.getByLabel("自定义职业 / 专业名称")).toHaveValue("AI 产品经理");
     await expect(page.getByLabel("专业术语（可选）")).toHaveValue("RAG，Figma");
     await app.evaluate(({ app }, documents) => app.setPath("documents", documents), profile);
     const archived = await page.evaluate(async () => window.desktop!.archiveRecording(new Uint8Array([26, 69, 223, 163]).buffer));
@@ -142,6 +403,99 @@ test("Electron opens with sandboxed preload and denies start without consent", a
     });
     expect(await page.evaluate(async () => window.desktop!.saveRecording(new Uint8Array([1]).buffer))).toBe(false);
     await page.screenshot({ path: "test-results/electron.png" });
+  } finally {
+    await app.close();
+    await rm(profile, { recursive: true, force: true });
+  }
+});
+
+test("Electron prereads and answers with the selected model and refreshes changed notes", async () => {
+  const profile = await mkdtemp(path.join(os.tmpdir(), "translate-index-smoke-"));
+  const folder = path.join(profile, "vault");
+  await mkdir(folder);
+  const waitingFolder = path.join(profile, "slow");
+  const nextFolder = path.join(profile, "new-vault");
+  await mkdir(waitingFolder);
+  await mkdir(nextFolder);
+  await writeFile(path.join(waitingFolder, "等待.md"), "等待索引");
+  await writeFile(path.join(nextFolder, "新答辩.md"), "## 研究数据\n对照组共纳入 61 人。");
+  const note = path.join(folder, "答辩.md");
+  await writeFile(note, "## 研究数据\n对照组共纳入 37 人。");
+  const app = await electron.launch({ args: [".", `--user-data-dir=${profile}`], timeout: 60_000 });
+  try {
+    await app.evaluate(({ dialog }, directories) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directories.shift()!] });
+      const fetch = globalThis.fetch;
+      const counters = { started: 0, paused: 0 };
+      Object.assign(globalThis, { preReadTest: counters });
+      globalThis.fetch = async (input, options) => {
+        if (input === "http://127.0.0.1:41873/v1/chat/completions") {
+          const body = JSON.parse(options!.body as string);
+          if (body.model !== "my-test-model") throw new Error("Wrong pre-read model");
+          const prompt = body.messages[1].content as string;
+          if (prompt.includes("等待索引")) {
+            counters.started++;
+            await new Promise<void>((_resolve, reject) => options!.signal!.addEventListener("abort", () => {
+              counters.paused++;
+              reject(options!.signal!.reason);
+            }, { once: true }));
+          }
+          const size = prompt.match(/对照组共纳入 (\d+) 人/)?.[1];
+          const answer = size ? `${size} 人（答辩.md · 研究数据）` : "未找到资料";
+          const preread = prompt.includes("<file_material>");
+          const bilingual = `<ko>${size}명입니다.</ko><zh>${answer}</zh>`;
+          return body.stream
+            ? new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: bilingual } }] })}\n\ndata: [DONE]\n\n`, {
+              headers: { "Content-Type": "text/event-stream" },
+            })
+            : Response.json({ choices: [{ message: { content: preread ? `已用测试模型预读 ${size} 人` : bilingual } }] });
+        }
+        return fetch(input, options);
+      };
+    }, [folder, waitingFolder, nextFolder]);
+    const page = await app.firstWindow();
+    await page.evaluate(() => window.desktop!.saveSettings({
+      sonioxKey: "", role: "", terms: "", aiProvider: "compatible",
+      aiBaseUrl: "http://127.0.0.1:41873/v1", aiModel: "my-test-model", aiApiKey: "test-key",
+    }));
+    await page.reload();
+    await page.getByRole("button", { name: /工作文件/ }).click();
+    await page.getByRole("button", { name: "选择文件夹" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("索引可用 · 1 个文件");
+    await expect(dialog).toContainText("对照组共纳入 37 人");
+    await expect(dialog).toContainText("模型已预读 1 个文件");
+    await expect(dialog).toContainText("已用测试模型预读 37 人");
+    await page.getByRole("button", { name: "关闭工作文件" }).click();
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send("session:event", {
+      type: "turn", id: "rehearsal-0", original: "对照组人数是多少？", timestamp: Date.now(), final: true,
+    }));
+    await expect(page.getByRole("button", { name: "帮我回答" })).toBeEnabled();
+    await page.keyboard.press("Control+Enter");
+    await expect(page.locator(".conversation-answer")).toContainText("37 人（答辩.md · 研究数据）");
+    await page.getByRole("button", { name: /工作文件/ }).click();
+    await writeFile(note, "## 研究数据\n对照组共纳入 48 人。");
+    await expect(dialog).toContainText("对照组共纳入 48 人");
+    await page.getByRole("button", { name: "关闭工作文件" }).click();
+    await page.getByRole("button", { name: "帮我回答" }).click();
+    await expect(page.locator(".conversation-answer").last()).toContainText("48 人（答辩.md · 研究数据）");
+    await page.getByRole("button", { name: /工作文件/ }).click();
+    const change = dialog.getByRole("button", { name: "更换文件夹" });
+    await change.click();
+    await expect(dialog.getByText(/\/slow$/)).toBeVisible();
+    await expect(dialog).toContainText("正在用当前模型预读");
+    await expect.poll(() => app.evaluate(() => (globalThis as any).preReadTest.started)).toBe(1);
+    await page.getByRole("button", { name: "关闭工作文件" }).click();
+    await page.getByRole("button", { name: "帮我回答" }).click();
+    await expect(page.locator(".conversation-answer").last()).toContainText("未找到资料");
+    await expect.poll(() => app.evaluate(() => (globalThis as any).preReadTest.started)).toBe(2);
+    expect(await app.evaluate(() => (globalThis as any).preReadTest.paused)).toBe(1);
+    await page.getByRole("button", { name: /工作文件/ }).click();
+    await expect(change).toBeEnabled();
+    await change.click();
+    await expect(dialog.getByText(/\/new-vault$/)).toBeVisible();
+    await expect(dialog).toContainText("对照组共纳入 61 人");
+    expect(JSON.parse(await readFile(path.join(profile, "work-source.json"), "utf8")).path).toBe(await realpath(nextFolder));
   } finally {
     await app.close();
     await rm(profile, { recursive: true, force: true });
@@ -214,10 +568,58 @@ test("local recording is opt-in, can be previewed and saved after pause", async 
   await expect.poll(() => page.locator(".recording-panel").textContent()).toContain("正在录音");
   await page.waitForTimeout(600);
   await page.getByRole("button", { name: "暂停翻译", exact: true }).click();
+  await page.getByRole("button", { name: /录音列表/ }).click();
   await expect(page.locator(".recording-item audio")).toBeVisible();
   await page.getByRole("button", { name: "保存录音", exact: true }).click();
   await expect(page.locator(".recording-item")).toContainText("已保存");
   await page.getByRole("button", { name: "移除", exact: true }).click();
   await expect(page.locator(".recording-item")).toHaveCount(0);
   await context.close();
+});
+
+test("skin switcher toggles between custom themes and persists", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "切换皮肤" }).click();
+  await page.getByRole("menuitemradio", { name: /丘比特粉/ }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-skin", "cupid");
+  await page.screenshot({ path: "test-results/cupid.png" });
+  await page.getByRole("button", { name: "切换皮肤" }).click();
+  await page.getByRole("menuitemradio", { name: /研究手账/ }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-skin", "lab-log");
+  await page.screenshot({ path: "test-results/lab-log.png" });
+  await page.getByRole("button", { name: "切换皮肤" }).click();
+  await page.getByRole("menuitemradio", { name: /手绘小怪/ }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-skin", "zine-doodle");
+  await page.screenshot({ path: "test-results/zine-doodle.png" });
+});
+
+test("the fullscreen workspace follows the viewport width on large displays", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("translate.skin", "zine-doodle");
+    Object.assign(window, {
+      desktop: { settings: async () => ({ soniox: true }), onEvent: () => () => {} },
+    });
+  });
+  await page.setViewportSize({ width: 3008, height: 1692 });
+  await page.goto("/");
+  await expect(page.locator("html")).toHaveAttribute("data-skin", "zine-doodle");
+
+  const transcript = page.locator(".transcript-card");
+  const controls = page.locator(".control-panel");
+  const fullWidth = (await transcript.boundingBox())!;
+  expect(fullWidth.x).toBeLessThan(32);
+  expect(fullWidth.width).toBeGreaterThan(3008 - 64);
+  expect((await controls.boundingBox())!.width).toBeCloseTo(fullWidth.width);
+
+  await page.getByRole("button", { name: "AI 建议", exact: true }).click();
+  const pane = page.getByRole("complementary", { name: "AI 建议" });
+  const paneBounds = (await pane.boundingBox())!;
+  expect(paneBounds.x + paneBounds.width).toBeCloseTo(fullWidth.x + fullWidth.width);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(3008);
+
+  await page.getByRole("button", { name: "关闭 AI 建议" }).click();
+  await page.setViewportSize({ width: 1240, height: 850 });
+  const windowed = (await transcript.boundingBox())!;
+  expect(windowed.width).toBeGreaterThan(1240 - 64);
+  await expect(page.getByRole("button", { name: "开始翻译", exact: true })).toBeInViewport();
 });

@@ -6,5 +6,6 @@ test-results/
 playwright-report/
 .env*
 !.env.example
+.trial-admin-token
 .DS_Store
 *.log

@@ -1,14 +1,29 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { DesktopAPI, SessionEvent, Settings } from "./types.js";
+import type { AIModelQuery, DesktopAPI, SessionEvent, Settings } from "./types.js";
 const api: DesktopAPI = {
   settings: () => ipcRenderer.invoke("settings:get"),
   saveSettings: (settings: Settings) =>
     ipcRenderer.invoke("settings:save", settings),
+  openEnvFile: () => ipcRenderer.invoke("settings:open-env"),
   start: (sampleRate, consent, sourceLanguage) =>
     ipcRenderer.invoke("session:start", sampleRate, consent, sourceLanguage),
   openRecords: () => ipcRenderer.invoke("records:open"),
   archiveRecording: (data) => ipcRenderer.invoke("recording:archive", data),
   saveRecording: (data) => ipcRenderer.invoke("recording:save", data),
+  enrollVoiceprint: (samples, sampleRate) => ipcRenderer.invoke("voiceprint:enroll", samples, sampleRate),
+  deleteVoiceprint: () => ipcRenderer.invoke("voiceprint:delete"),
+  chooseWorkSource: () => ipcRenderer.invoke("work-source:choose"),
+  disconnectWorkSource: () => ipcRenderer.invoke("work-source:disconnect"),
+  refreshWorkIndex: () => ipcRenderer.invoke("work-source:refresh"),
+  readWorkContext: () => ipcRenderer.invoke("work-source:read"),
+  localModelStatus: () => ipcRenderer.invoke("local-model:status"),
+  analyzeWorkContext: () => ipcRenderer.invoke("local-model:analyze-work"),
+  askWorkContext: (question, requestId, history) => ipcRenderer.invoke("ai:ask-work", question, requestId, history),
+  askConversation: (transcript, question, translation, requestId, history) => ipcRenderer.invoke("ai:ask-conversation", transcript, question, translation, requestId, history),
+  warmAnswer: () => ipcRenderer.invoke("ai:warm-answer"),
+  cancelAnswer: (requestId) => ipcRenderer.invoke("ai:cancel-answer", requestId),
+  summarizeMeeting: (transcript, mode) => ipcRenderer.invoke("ai:summarize-meeting", transcript, mode),
+  listAIModels: (query: AIModelQuery) => ipcRenderer.invoke("ai:list-models", query),
   audio: (frame) => ipcRenderer.send("session:audio", frame),
   pause: () => ipcRenderer.invoke("session:pause"),
   clear: () => ipcRenderer.invoke("session:clear"),

@@ -11,14 +11,27 @@
     "test": "tsx --test tests/*.test.ts",
     "test:ui": "playwright test",
     "preview": "vite --host 127.0.0.1",
-    "package:mac": "npm run build && electron-builder --mac zip --publish never",
-    "test:package": "node tests/package-smoke.mjs"
+    "package:mac": "npm run build && electron-builder --mac dmg --publish never",
+    "test:package": "node tests/package-smoke.mjs",
+    "trial:on": "node scripts/trial-toggle.mjs on",
+    "trial:off": "node scripts/trial-toggle.mjs off",
+    "trial:status": "node scripts/trial-toggle.mjs status"
   },
   "keywords": [],
   "author": "boboni-cell",
   "license": "MIT",
   "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "@mdgate/keynote": "0.6.26",
+    "@mdgate/numbers": "0.6.26",
+    "@mdgate/pages": "0.6.26",
+    "@napi-rs/canvas": "^1.2.0",
+    "@rhwp/core": "0.9.1",
+    "ag-psd": "34.2.3",
+    "fflate": "0.8.3",
     "lucide-react": "^1.58.0",
+    "officeparser": "8.4.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "ws": "^8.22.0"
@@ -42,6 +55,7 @@
   "build": {
     "appId": "com.boboni.translate",
     "productName": "听译",
+    "artifactName": "听译-${version}-${arch}.${ext}",
     "directories": {
       "output": "release"
     },
@@ -50,15 +64,25 @@
       "dist-electron/**/*",
       "package.json"
     ],
+    "extraResources": [
+      {
+        "from": ".env.example",
+        "to": ".env.example"
+      }
+    ],
     "mac": {
       "category": "public.app-category.productivity",
+      "icon": "build/icon.icns",
       "target": [
-        "zip"
+        "dmg"
       ],
       "identity": null,
       "extendInfo": {
         "NSMicrophoneUsageDescription": "听译需要麦克风来实时识别韩语并翻译为中文。"
       }
+    },
+    "dmg": {
+      "title": "听译 ${version}"
     }
   }
 }

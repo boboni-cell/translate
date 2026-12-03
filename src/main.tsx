@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   AudioLines,
@@ -8,8 +8,12 @@ import {
   ChevronDown,
   CircleHelp,
   Globe2,
-  Headphones,
+  Fingerprint,
+  FolderOpen,
+  FileText,
+  BrainCircuit,
   Mic,
+  Palette,
   Pause,
   Play,
   RefreshCw,
@@ -18,16 +22,27 @@ import {
   Trash2,
   X,
   Volume2,
-  Wifi,
   AlertCircle,
 } from "lucide-react";
 import type {
   DesktopAPI,
   SessionEvent,
   SettingsStatus,
+  WorkContext,
+  WorkAnalysis,
+  LocalModelStatus,
+  MeetingSummary,
+  MeetingSummaryMode,
+  WorkIndexStatus,
+  TranslationMode,
 } from "../electron/types";
 import { Microphone, microphoneError } from "./audio";
 import "./style.css";
+import { AnswerEntries, useAnswerThread } from "./answers";
+import { isQuestion, turnText, type MeetingTurn } from "./meeting";
+import { professionCategories, professionPresets, professionTerms, professionTermCount } from "./professions";
+import { applySkin, readSkin, saveSkin, skins, type SkinId } from "./themes";
+import { PixelBow, PixelHeart, PixelStar, LabClip, LabStamp, DoodleMascot } from "./cupid-art";
 declare global {
   interface Window {
     desktop?: DesktopAPI;
@@ -38,12 +53,26 @@ type Segment = {
   original: string;
   timestamp: number;
   confidence: number;
-  sourceLanguage?: "ko" | "zh";
+  sourceLanguage?: string;
   translation?: string;
   error?: string;
   latency?: number;
+  targetLanguage?: string;
 };
 type State = "idle" | "connecting" | "listening" | "paused" | "error";
+const aiProviders = [
+  { id: "ollama", name: "本地 Ollama / Qwen", baseUrl: "http://127.0.0.1:11434/v1", model: "qwen3.8:27b" },
+  { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "" },
+  { id: "xai", name: "xAI / Grok", baseUrl: "https://api.x.ai/v1", model: "" },
+  { id: "anthropic", name: "Anthropic / Claude", baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-5" },
+  { id: "deepseek", name: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "" },
+  { id: "gemini", name: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "" },
+  { id: "qwen", name: "阿里云百炼 / Qwen", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "" },
+  { id: "siliconflow", name: "轨迹流动 / 硅基流动", baseUrl: "https://api.siliconflow.cn/v1", model: "" },
+  { id: "nanogpt", name: "NanoGPT", baseUrl: "https://api.nano-gpt.com/api/v1", model: "auto-model" },
+  { id: "openrouter", name: "OpenRouter（多厂商）", baseUrl: "https://openrouter.ai/api/v1", model: "" },
+  { id: "custom", name: "自定义兼容 API", baseUrl: "", model: "" },
+] as const;
 const labels: Record<State, string> = {
   idle: "准备就绪",
   connecting: "正在连接",
@@ -51,14 +80,111 @@ const labels: Record<State, string> = {
   paused: "已暂停",
   error: "连接异常",
 };
+const assistantLayoutKey = "translate.assistant-layout";
+const defaultAssistantLayout = { dock: "right" as "right" | "top", right: 33, top: 40 };
+const assistantLimits = { right: [28, 64], top: [36, 64] };
+function clampAssistantSize(dock: "right" | "top", size: number) {
+  const [min, max] = assistantLimits[dock];
+  return Math.max(min, Math.min(max, Math.round(size)));
+}
+function readAssistantLayout() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(assistantLayoutKey) ?? "{}");
+    return {
+      dock: saved.dock === "top" ? "top" as const : "right" as const,
+      right: Number.isFinite(saved.right) ? clampAssistantSize("right", saved.right) : defaultAssistantLayout.right,
+      top: Number.isFinite(saved.top) ? clampAssistantSize("top", saved.top) : defaultAssistantLayout.top,
+    };
+  } catch {
+    return defaultAssistantLayout;
+  }
+}
+function AssistantDivider({ dock, size, resize }: {
+  dock: "top" | "right"; size: number; resize: (size: number) => void;
+}) {
+  const [min, max] = assistantLimits[dock];
+  const top = dock === "top";
+  return <div
+    className="assistant-divider" role="separator" tabIndex={0} aria-controls="assistant-panel"
+    aria-label={top ? "调整 AI 面板高度" : "调整 AI 侧栏宽度"}
+    aria-orientation={top ? "horizontal" : "vertical"}
+    aria-valuemin={min} aria-valuemax={max} aria-valuenow={size} aria-valuetext={`${size}%`}
+    title={top ? "上下拖动调整面板高度" : "左右拖动调整侧栏宽度"}
+    onPointerDown={(event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.currentTarget.focus();
+      event.currentTarget.setPointerCapture(event.pointerId);
+    }}
+    onPointerMove={(event) => {
+      const handle = event.currentTarget;
+      if (!handle.hasPointerCapture(event.pointerId)) return;
+      const bounds = handle.parentElement!.getBoundingClientRect();
+      const available = top ? bounds.height : bounds.width;
+      if (available <= 0) return;
+      const distance = top ? event.clientY - bounds.top - handle.offsetHeight / 2
+        : bounds.right - event.clientX - handle.offsetWidth / 2;
+      resize(100 * distance / available);
+    }}
+    onDoubleClick={() => resize(defaultAssistantLayout[dock])}
+    onKeyDown={(event) => {
+      const step = event.shiftKey ? 10 : 3;
+      const next = event.key === "Home" ? min : event.key === "End" ? max :
+        event.key === (top ? "ArrowDown" : "ArrowLeft") ? size + step :
+        event.key === (top ? "ArrowUp" : "ArrowRight") ? size - step : undefined;
+      if (next === undefined) return;
+      event.preventDefault();
+      resize(next);
+    }}
+  />;
+}
+
 function App() {
   const api = window.desktop;
-  const [sourceLanguage, setSourceLanguage] = useState<"ko" | "zh" | "auto">("auto");
-  const koreanSource = sourceLanguage === "ko";
+  const isElectron = typeof navigator !== "undefined" && navigator.userAgent.includes("Electron");
+  const [skin, setSkin] = useState<SkinId>(readSkin);
+  const [showSkins, setShowSkins] = useState(false);
+  const skinMenuRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    applySkin(skin);
+    saveSkin(skin);
+  }, [skin]);
+  useEffect(() => {
+    if (!showSkins) return;
+    const onPointer = (event: MouseEvent) => {
+      if (skinMenuRef.current && !skinMenuRef.current.contains(event.target as Node)) setShowSkins(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setShowSkins(false);
+    };
+    document.addEventListener("mousedown", onPointer);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointer);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [showSkins]);
+  const [sourceLanguage, setSourceLanguage] = useState<TranslationMode>("bilingual");
   const [state, setState] = useState<State>("idle");
   const [settings, setSettings] = useState<SettingsStatus>();
   const [showSettings, setShowSettings] = useState(new URLSearchParams(window.location.search).has("settings"));
+  const [showAISettings, setShowAISettings] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
+  const [showVoiceprint, setShowVoiceprint] = useState(false);
+  const [showWorkContext, setShowWorkContext] = useState(false);
+  const assistant = useAnswerThread(api);
+  const [showAssistant, setShowAssistant] = useState(false);
+  const [assistantLayout, setAssistantLayout] = useState(readAssistantLayout);
+  const [askText, setAskText] = useState("");
+  const [showRecordings, setShowRecordings] = useState(false);
+  const [triggerMode, setTriggerMode] = useState<"manual" | "auto">("manual");
+  const [turns, setTurns] = useState<MeetingTurn[]>([]);
+  const [meetingSummary, setMeetingSummary] = useState<{ mode: MeetingSummaryMode; result: MeetingSummary }>();
+  const [summarizing, setSummarizing] = useState<MeetingSummaryMode>();
+  const answerButton = useRef<HTMLButtonElement>(null);
+  const summaryRequest = useRef<symbol | undefined>(undefined);
+  const seenTurn = useRef("");
+  const queuedQuestion = useRef<MeetingTurn | undefined>(undefined);
   const [segments, setSegments] = useState<Segment[]>([]);
   const [interim, setInterim] = useState("");
   const [error, setError] = useState("");
@@ -74,11 +200,23 @@ function App() {
   const [confirmClear, setConfirmClear] = useState(false);
   const microphone = useRef<Microphone | null>(null);
   const generation = useRef(0);
-  const bottom = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
   const scroll = useRef<HTMLDivElement>(null);
   const receiving = useRef(false);
   const busy = state === "connecting" || state === "listening";
-  const configured = settings?.soniox;
+  const configured = settings?.soniox || settings?.trial;
+  const modalOpen = showSettings || showAISettings || showHelp || showVoiceprint || showWorkContext || showRecordings || confirmClear;
+  const assistantVisible = showAssistant || !!meetingSummary;
+  const dockControl = <button className="assistant-dock" onClick={() => setAssistantLayout((layout) =>
+    ({ ...layout, dock: layout.dock === "right" ? "top" : "right" }))}>
+    {assistantLayout.dock === "right" ? "移到上方" : "移到右侧"}
+  </button>;
+  const hasTranscript = turns.some((turn) => turn.original) || segments.some((segment) => segment.original) || !!interim;
+  function applySettings(value: SettingsStatus) {
+    setSettings((previous) => previous && (previous.workIndexRevision ?? 0) > (value.workIndexRevision ?? 0)
+      ? { ...value, workSource: previous.workSource, workIndex: previous.workIndex, workIndexRevision: previous.workIndexRevision }
+      : value);
+  }
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
       if ((recordEnabled && busy) || recordings.some((item) => !item.saved)) {
@@ -113,7 +251,7 @@ function App() {
   useEffect(() => {
     void api
       ?.settings()
-      .then(setSettings)
+      .then(applySettings)
       .catch(() => setError("无法读取服务配置。"));
     void refreshDevices();
     const handler = () => void refreshDevices();
@@ -128,6 +266,18 @@ function App() {
           microphone.current?.stop();
           microphone.current = null;
         }
+      } else if (event.type === "work-index") {
+        setSettings((previous) => previous && event.revision > (previous.workIndexRevision ?? 0) ? {
+          ...previous, workSource: event.folder || undefined, workIndex: event.index, workIndexRevision: event.revision,
+        } : previous);
+      } else if (event.type === "turn") {
+        setTurns((items) => {
+          const index = items.findIndex((item) => item.id === event.id);
+          if (index < 0) return [...items, event];
+          const next = items.slice();
+          next[index] = event;
+          return next;
+        });
       } else if (event.type === "interim") setInterim(event.text);
       else if (event.type === "segment")
         setSegments((items) => items.some((item) => item.id === event.id)
@@ -160,9 +310,12 @@ function App() {
     };
   }, []);
   useEffect(() => {
-    if (autoScroll && (segments.length || interim))
-      bottom.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [segments, interim, autoScroll]);
+    try { localStorage.setItem(assistantLayoutKey, JSON.stringify(assistantLayout)); }
+    catch { /* The current window still uses the selected layout. */ }
+  }, [assistantLayout]);
+  useLayoutEffect(() => {
+    if (following.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+  }, [turns, segments, interim, showAssistant, meetingSummary, assistantLayout]);
   useEffect(() => {
     if (state !== "listening") return;
     const timer = setInterval(() => setSeconds((value) => value + 1), 1000);
@@ -247,196 +400,332 @@ function App() {
       }
     }
   }
+  function transcriptLines() {
+    if (turns.some((turn) => turn.original)) return turns.filter((turn) => turn.original).map(turnText);
+    return segments.filter((segment) => segment.original).map((segment) =>
+      turnText({ ...segment, final: true }) + (segment.translation ? `\n译文：${segment.translation}` : "")
+    ).concat(interim ? [`[未定稿] ${interim}`] : []);
+  }
+  function answerConversation(turn?: MeetingTurn, typed?: string) {
+    if (!api || assistant.pending || (!hasTranscript && !typed)) return;
+    const latestTurn = turn ?? turns.filter((item) => item.original).at(-1);
+    const latest = typed || latestTurn?.original || interim || segments.at(-1)?.original || "";
+    const turnIndex = turn ? turns.findIndex((item) => item.id === turn.id) : -1;
+    const lines = turnIndex >= 0 ? turns.slice(Math.max(0, turnIndex - 5), turnIndex + 1).map(turnText) : transcriptLines().slice(-6);
+    const transcript = lines.join("\n").slice(-5000);
+    const translation = latestTurn?.translation ?? segments.at(-1)?.translation;
+    setShowAssistant(true);
+    if (typed) setAskText("");
+    void assistant.ask(latest, (id, history) => api.askConversation(transcript, latest, translation?.slice(-240), id, history));
+  }
+  function closeAssistant() {
+    queuedQuestion.current = undefined;
+    setTriggerMode("manual");
+    assistant.stop();
+    setShowAssistant(false);
+  }
+  async function requestMeetingSummary(mode: MeetingSummaryMode) {
+    if (!api || summaryRequest.current || !hasTranscript) return;
+    const request = Symbol();
+    summaryRequest.current = request;
+    const transcript = transcriptLines().join("\n");
+    setSummarizing(mode);
+    setError("");
+    try {
+      const result = await api.summarizeMeeting(transcript, mode);
+      if (summaryRequest.current === request) setMeetingSummary({ mode, result });
+    } catch (err) {
+      if (summaryRequest.current === request) setError(microphoneError(err));
+    } finally {
+      if (summaryRequest.current === request) {
+        summaryRequest.current = undefined;
+        setSummarizing(undefined);
+      }
+    }
+  }
+  useEffect(() => {
+    const previous = seenTurn.current ? turns.findIndex((turn) => turn.id === seenTurn.current) : -1;
+    const finalized = turns.slice(previous + 1).filter((turn) => turn.final);
+    if (finalized.length) seenTurn.current = finalized.at(-1)!.id;
+    if (triggerMode !== "auto" || state !== "listening" || modalOpen) {
+      queuedQuestion.current = undefined;
+      return;
+    }
+    const question = finalized.filter((turn) => isQuestion(turn.original)).at(-1);
+    if (question) queuedQuestion.current = question;
+    if (!assistant.pending && queuedQuestion.current) {
+      const next = queuedQuestion.current;
+      queuedQuestion.current = undefined;
+      void answerConversation(next);
+    }
+  }, [turns, triggerMode, state, assistant.pending, modalOpen]);
+  useEffect(() => {
+    if (modalOpen) return;
+    const shortcut = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && showAssistant) { closeAssistant(); return; }
+      if (event.key !== "Enter" || (!event.metaKey && !event.ctrlKey) || event.altKey || event.shiftKey || event.repeat) return;
+      if (event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable]")) return;
+      if (answerButton.current?.disabled) return;
+      event.preventDefault();
+      answerButton.current?.click();
+    };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [modalOpen, showAssistant]);
   async function clear() {
+    summaryRequest.current = undefined;
+    assistant.clear();
+    setShowAssistant(false);
+    queuedQuestion.current = undefined;
+    seenTurn.current = "";
+    setSummarizing(undefined);
+    setMeetingSummary(undefined);
     await pause();
     await api?.clear();
     setSegments([]);
+    setTurns([]);
+    seenTurn.current = "";
     setSeconds(0);
     setError("");
+    following.current = true;
     setAutoScroll(true);
     setConfirmClear(false);
   }
-  const latency = segments
-    .filter((s) => s.latency !== undefined)
-    .slice(-1)[0]?.latency;
+  const captions: Segment[] = turns.length ? turns.filter((turn) => turn.original || turn.translation)
+    .map((turn) => ({ ...turn, confidence: 1 })) : segments;
   return (
-    <div className="app">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-icon">
-            <AudioLines size={24} />
+    <div className={`app${isElectron ? " is-electron" : ""}`}>
+      <header className="topbar">
+        <div className="topbar-left">
+          <div className="brand-mark">
+            {skin === "cupid" ? (
+              <PixelBow className="cupid-brand-bow" />
+            ) : skin === "zine-doodle" ? (
+              <DoodleMascot className="doodle-brand-icon" size={26} />
+            ) : (
+              <span className="brand-glyph" aria-hidden="true">
+                <AudioLines size={15} strokeWidth={2.2} />
+              </span>
+            )}
+            <span className="brand-name">听译</span>
+            <h1 className="sr-only">现场翻译</h1>
           </div>
-          <span>
-            听译<span className="brand-en">TRANSLATE</span>
+          <span className="topbar-sep" aria-hidden="true" />
+          <div className="language-direction">
+            <label className="sr-only" htmlFor="direction">翻译方向</label>
+            <select id="direction" value={sourceLanguage}
+              onChange={async (event) => {
+                const next = event.target.value as TranslationMode;
+                await pause();
+                setSourceLanguage(next);
+              }}>
+              <option value="bilingual">中韩自动双向 · 中文 ⇄ 韩语</option>
+              <option value="zh">自动识别任意语言 → 中文</option>
+              <option value="ko">自动识别任意语言 → 한국어</option>
+              <option value="en">自动识别任意语言 → English</option>
+              <option value="ja">自动识别任意语言 → 日本語</option>
+            </select>
+            <ChevronDown className="select-chevron" size={13} aria-hidden="true" />
+          </div>
+          <div className={`status-pill ${state}`}>
+            <span className="status-dot" />
+            <span>{labels[state]}</span>
+          </div>
+          <span className="timer" aria-label="本次计时">
+            {String(Math.floor(seconds / 60)).padStart(2, "0")}:
+            {String(seconds % 60).padStart(2, "0")}
           </span>
         </div>
-        <div className="nav-section">工作空间</div>
-        <div className="nav-item selected">
-          <Headphones size={19} />
-          <span>现场翻译</span>
-          <span className="nav-dot" />
-        </div>
-        <div className="sidebar-note">
-          <span className="tiny-label">专注当下的对话</span>
-          <p>
-            听懂每一句，
-            <br />
-            让交流自然发生。
-          </p>
-          <div className="language-pills">
-            <span>한국어</span>
-            <ArrowRight size={13} />
-            <span>中文</span>
-          </div>
-        </div>
-        <div className="sidebar-bottom">
-          <button onClick={() => setShowSettings(true)}>
-            <Settings2 size={17} />
-            服务设置
+        <nav className="topbar-nav" aria-label="工具与设置">
+          <button className="nav-chip" onClick={() => setShowWorkContext(true)}>
+            <FolderOpen size={14} />
+            <span>工作文件</span>
+            {settings?.workIndex?.state === "indexing" && <span className="chip-dot warn" title="建索引中" />}
+            {settings?.workIndex?.state === "error" && <span className="chip-dot error" title="索引异常" />}
+            {settings?.workSource && settings?.workIndex?.state !== "indexing" && settings?.workIndex?.state !== "error" && (
+              <span className="chip-dot ok" title="索引可用" />
+            )}
           </button>
-          <button onClick={() => setShowHelp(true)}>
-            <CircleHelp size={17} />
-            使用说明
+          <button className="nav-chip" onClick={() => setShowVoiceprint(true)}>
+            <Fingerprint size={14} />
+            <span>我的声纹</span>
+            {settings?.voiceprint && <span className="chip-dot ok" title="已录入" />}
           </button>
-          <div className="version">
-            <span className="version-dot" />
-            本地桌面应用 <span>v0.1</span>
-          </div>
-        </div>
-      </aside>
-      <main>
-        <header>
-          <div className="breadcrumb">
-            工作空间 <span>/</span> <strong>现场翻译</strong>
-          </div>
-          <div className="header-right">
-            <span className="local-badge">
-              <ShieldCheck size={14} />
-              {recordEnabled ? "本地录音已开启" : "录音未开启"}
-            </span>
+          <button className="nav-chip" onClick={() => setShowAISettings(true)}>
+            <BrainCircuit size={14} />
+            <span>AI 模型</span>
+            <span className="chip-meta">{settings?.aiProvider && settings.aiProvider !== "ollama" ? "API" : "Qwen"}</span>
+          </button>
+          <button
+            className="nav-chip"
+            aria-label="打开设置"
+            title="服务设置"
+            onClick={() => setShowSettings(true)}
+          >
+            <Settings2 size={14} />
+            <span>设置</span>
+          </button>
+          <div className="skin-picker" ref={skinMenuRef}>
             <button
-              className="icon-button"
-              aria-label="打开设置"
-              onClick={() => setShowSettings(true)}
+              className={`nav-chip${showSkins ? " active" : ""}`}
+              aria-label="切换皮肤"
+              aria-expanded={showSkins}
+              aria-haspopup="menu"
+              title="切换界面皮肤"
+              onClick={() => setShowSkins((open) => !open)}
             >
-              <Settings2 size={18} />
+              <Palette size={14} />
+              <span>皮肤</span>
+            </button>
+            {showSkins && (
+              <div className="skin-menu" role="menu" aria-label="选择皮肤">
+                <div className="skin-menu-head">SKIN // 皮肤</div>
+                {skins.map((item) => (
+                  <button
+                    key={item.id}
+                    role="menuitemradio"
+                    aria-checked={skin === item.id}
+                    className={`skin-option${skin === item.id ? " selected" : ""}`}
+                    onClick={() => {
+                      setSkin(item.id);
+                      setShowSkins(false);
+                    }}
+                  >
+                    <span className="skin-swatches" aria-hidden="true">
+                      {item.swatch.map((color, idx) => (
+                        <i key={idx} style={{ background: color }} />
+                      ))}
+                    </span>
+                    <span className="skin-meta">
+                      <strong>{item.name}</strong>
+                      <span>{item.subtitle}</span>
+                    </span>
+                    {skin === item.id && <Check size={13} />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <button
+            className="icon-button"
+            aria-label="使用说明"
+            title="使用说明"
+            onClick={() => setShowHelp(true)}
+          >
+            <CircleHelp size={15} />
+          </button>
+        </nav>
+      </header>
+      <main className="workspace">
+        {!api && (
+          <div className="notice">
+            <AlertCircle size={15} />
+            <span>当前为浏览器界面预览。实时翻译请运行桌面应用。</span>
+          </div>
+        )}
+        {error && (
+          <div className="notice error" role="alert">
+            <AlertCircle size={15} />
+            <span>{error}</span>
+            <button aria-label="关闭提示" onClick={() => setError("")}>
+              <X size={15} />
             </button>
           </div>
-        </header>
-        <section className="workspace">
-          <div className="page-title">
-            <div>
-              <div className="eyebrow">LIVE TRANSLATION</div>
-              <h1>
-                让语言，不再是距离<span>。</span>
-              </h1>
-              <p>专注交流，原文与译文会在这里同步呈现。</p>
-            </div>
-            <div className={`status-pill ${state}`}>
-              <span />
-              {labels[state]}
-            </div>
-          </div>
-          {!api && (
-            <div className="notice">
-              <AlertCircle size={17} />
-              当前为浏览器界面预览。实时翻译请运行桌面应用。
-            </div>
-          )}
-          {error && (
-            <div className="notice error" role="alert">
-              <AlertCircle size={17} />
-              <span>{error}</span>
-              <button aria-label="关闭提示" onClick={() => setError("")}>
-                <X size={16} />
-              </button>
-            </div>
-          )}
-          <div className="session-toolbar">
-            <div className="language-direction">
-              <label htmlFor="direction">翻译方向</label>
-              <select id="direction" value={sourceLanguage}
-                onChange={async (event) => {
-                  const next = event.target.value as "ko" | "zh" | "auto";
-                  await pause();
-                  setSourceLanguage(next);
-                }}>
-                <option value="auto">自动双向 · 中文 ⇄ 韩语</option>
-                <option value="ko">韩语 → 简体中文</option>
-                <option value="zh">中文 → 韩语</option>
-              </select>
-            </div>
-            <div className="session-tools">
-              <span className="timer">
-                {String(Math.floor(seconds / 60)).padStart(2, "0")}:
-                {String(seconds % 60).padStart(2, "0")}
-              </span>
-              <span className="divider" />
-              <button
-                disabled={!segments.length && !interim}
-                onClick={() => setConfirmClear(true)}
-              >
-                <Trash2 size={15} />
-                清除字幕
-              </button>
-            </div>
-          </div>
+        )}
+        <div className={`reading-area${assistantVisible ? ` assistant-${assistantLayout.dock}` : ""}`}
+          style={{ "--assistant-size": `${assistantLayout[assistantLayout.dock]}%` } as React.CSSProperties}>
           <div className="transcript-card">
+            {skin === "cupid" && (
+              <>
+                <PixelHeart className="cupid-corner cupid-tl" size={11} />
+                <PixelHeart className="cupid-corner cupid-tr" size={11} />
+                <PixelHeart className="cupid-corner cupid-bl" size={11} />
+                <PixelHeart className="cupid-corner cupid-br" size={11} />
+              </>
+            )}
+            {skin === "lab-log" && <LabClip className="lab-clip-ornament" />}
             <div className="column-head">
-              <div>
-                <span className="column-dot" />
-                {sourceLanguage === "auto" ? "原文 · 自动识别中韩" : koreanSource ? "韩语原文" : "中文原文"} <span>{sourceLanguage === "auto" ? "ORIGINAL" : koreanSource ? "KOREAN" : "CHINESE"}</span>
+              <div className="column-title">
+                <span className={`column-dot ${state === "listening" ? "live" : ""}`} />
+                <strong>字幕</strong>
+                <span className="column-sub">
+                  {sourceLanguage === "bilingual" ? "中韩自动互译" : `自动识别语言 · 翻译为${({ zh: "中文", ko: "韩语", en: "英语", ja: "日语" } as const)[sourceLanguage]}`}
+                </span>
               </div>
-              <div>
-                <span className="column-dot blue" />
-                {sourceLanguage === "auto" ? "译文 · 自动翻译为另一语言" : koreanSource ? "中文翻译" : "韩语翻译"} <span>{sourceLanguage === "auto" ? "TRANSLATION" : koreanSource ? "CHINESE" : "KOREAN"}</span>
+              <div className="session-tools">
+                <div className="compact-select">
+                  <select aria-label="回答触发方式" value={triggerMode}
+                    onChange={(event) => setTriggerMode(event.target.value as "manual" | "auto")}>
+                    <option value="manual">手动触发</option>
+                    <option value="auto">自动检测</option>
+                  </select>
+                  <ChevronDown className="select-chevron" size={12} aria-hidden="true" />
+                </div>
+                <button ref={answerButton} className="ai-assist-button" disabled={!api || assistant.pending || !hasTranscript}
+                  aria-keyshortcuts="Meta+Enter Control+Enter" title="根据最近发言生成回答建议（⌘ / Ctrl + Enter）"
+                  onClick={() => void answerConversation()}>
+                  <BrainCircuit size={14} />
+                  <span>帮我回答</span>
+                </button>
+                <button className={`tool-btn${showAssistant ? " active" : ""}`} aria-expanded={showAssistant} disabled={!api} onClick={() => {
+                  if (showAssistant) closeAssistant();
+                  else { setShowAssistant(true); void api?.warmAnswer?.().catch(() => {}); }
+                }}>AI 建议</button>
+                <span className="divider" aria-hidden="true" />
+                <button className="tool-btn" disabled={!api || !hasTranscript || !!summarizing} onClick={() => void requestMeetingSummary("live")}>
+                  {summarizing === "live" ? "正在总结…" : "总结到目前为止"}
+                </button>
+                <button className="tool-btn" disabled={!api || !hasTranscript || busy || !!summarizing} onClick={() => void requestMeetingSummary("final")}>
+                  {summarizing === "final" ? "正在生成…" : "生成会后纪要"}
+                </button>
+                <span className="divider" aria-hidden="true" />
+                <button
+                  className="tool-btn ghost-danger"
+                  disabled={!hasTranscript}
+                  onClick={() => setConfirmClear(true)}
+                >
+                  <Trash2 size={13} />
+                  <span>清除字幕</span>
+                </button>
               </div>
             </div>
             <div
-              className="transcript-scroll"
-              ref={scroll}
-              onScroll={() => {
-                const el = scroll.current;
-                if (el)
-                  setAutoScroll(
-                    el.scrollHeight - el.scrollTop - el.clientHeight < 90,
-                  );
+              className="transcript-scroll" ref={scroll} tabIndex={0} aria-label="字幕时间线"
+              onWheel={(event) => {
+                if (event.deltaY < 0) { following.current = false; setAutoScroll(false); }
+              }}
+              onScroll={(event) => {
+                const node = event.currentTarget;
+                const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 20;
+                following.current = atBottom;
+                setAutoScroll(atBottom);
               }}
             >
-              {!segments.length && !interim ? (
+              {!captions.length && !interim ? (
                 <div className="empty-state">
-                  <div className="empty-illustration">
-                    <div className="orbit orbit-one" />
-                    <div className="orbit orbit-two" />
-                    <div className="wave-icon">
-                      <AudioLines size={40} strokeWidth={1.7} />
-                    </div>
-                    <span className="floating-mark">한</span>
-                    <span className="floating-mark mark-two">中</span>
+                  <div className="empty-badge" aria-hidden="true">
+                    {skin === "cupid" ? (
+                      <PixelStar size={22} />
+                    ) : skin === "lab-log" ? (
+                      <LabStamp />
+                    ) : skin === "zine-doodle" ? (
+                      <DoodleMascot size={36} />
+                    ) : (
+                      <AudioLines size={22} strokeWidth={1.75} />
+                    )}
                   </div>
                   <h2>
                     {configured ? "准备好，开始一段对话" : "从听见，到听懂"}
                   </h2>
                   <p>
                     {configured
-                      ? `点击下方「开始翻译」，${sourceLanguage === "auto" ? "中韩语会自动互译，无需手动切换" : koreanSource ? "韩语将自动转为中文" : "中文将自动转为韩语"}。`
+                      ? `点击下方「开始翻译」，${sourceLanguage === "bilingual" ? "中韩语会自动互译" : "系统会自动识别输入语言，并翻译为固定目标语言"}。${settings?.soniox ? "" : " 当前使用 6 小时免费试用。"}`
                       : "连接语音与翻译服务，开启你的实时韩中翻译。"}
                   </p>
                   <div className="empty-features">
-                    <span>
-                      <Mic size={14} />
-                      实时收音
-                    </span>
-                    <i />
-                    <span>
-                      <Globe2 size={14} />
-                      双语字幕
-                    </span>
-                    <i />
-                    <span>
-                      <ShieldCheck size={14} />
-                      可选本地录音
-                    </span>
+                    <span><Mic size={13} />实时收音</span>
+                    <span><Globe2 size={13} />双语字幕</span>
+                    <span><ShieldCheck size={13} />可选本地录音</span>
                   </div>
                   {!configured && (
                     <button
@@ -444,17 +733,19 @@ function App() {
                       onClick={() => setShowSettings(true)}
                     >
                       配置翻译服务
-                      <ArrowRight size={15} />
+                      <ArrowRight size={14} />
                     </button>
                   )}
                 </div>
               ) : (
-                <>
-                  {segments.map((segment, index) => (
+                <div className="transcript-list">
+                  {captions.map((segment) => (
                     <div className="transcript-row" key={segment.id}>
                       <div className="original">
                         <div className="segment-meta">
-                          <span>{String(index + 1).padStart(2, "0")} · {segment.sourceLanguage === "zh" ? "中 → 韩" : "韩 → 中"}</span>
+                          <span className="lang-tag">
+                            {segment.sourceLanguage === "zh" ? "中文原文" : segment.sourceLanguage === "ko" ? "韩语原文" : "原文"}
+                          </span>
                           <time>
                             {new Date(segment.timestamp).toLocaleTimeString(
                               "zh-CN",
@@ -465,14 +756,15 @@ function App() {
                             <span className="uncertain">识别待确认</span>
                           )}
                         </div>
-                        <p lang={segment.sourceLanguage ?? "ko"}>{segment.original}</p>
+                        <p lang={segment.sourceLanguage}>{segment.original}</p>
                       </div>
                       <div className="translated">
                         {segment.translation ? (
-                          <p lang={segment.sourceLanguage === "zh" ? "ko" : "zh"}>{segment.translation}</p>
+                          <p lang={segment.targetLanguage ?? (sourceLanguage !== "bilingual" ? sourceLanguage : undefined)}>{segment.translation}</p>
                         ) : (
                           <div className="translating">
-                            <span className="loading-dots">•••</span>正在翻译
+                            {segment.error || (segment.targetLanguage && segment.sourceLanguage === segment.targetLanguage
+                              ? "已是目标语言" : state === "listening" ? "正在翻译…" : "等待译文")}
                           </div>
                         )}
                       </div>
@@ -483,7 +775,7 @@ function App() {
                       <div className="original">
                         <div className="segment-meta">
                           <span className="live-indicator" />
-                          正在识别
+                          <span>正在识别</span>
                         </div>
                         <p lang={sourceLanguage}>
                           {interim}
@@ -495,38 +787,79 @@ function App() {
                       </div>
                     </div>
                   )}
-                </>
+                </div>
               )}
-              <div ref={bottom} />
             </div>
             <div className="transcript-footer">
               <span>
-                <span
-                  className={`small-dot ${state === "listening" ? "green" : ""}`}
-                />
+                <span className={`small-dot ${state === "listening" ? "green" : ""}`} />
                 {state === "listening"
                   ? "持续收音中 · 双语字幕实时更新"
                   : "仅在开始后收音 · 字幕自动保存在本地"}
               </span>
               <button
                 onClick={() => {
+                  following.current = true;
                   setAutoScroll(true);
-                  bottom.current?.scrollIntoView({ behavior: "smooth" });
+                  if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
                 }}
                 className={autoScroll ? "follow-active" : ""}
               >
-                <ArrowDown size={13} />
-                跟随最新
+                <ArrowDown size={12} />
+                {autoScroll ? "跟随最新" : "回到最新"}
               </button>
             </div>
           </div>
+          {assistantVisible && <AssistantDivider dock={assistantLayout.dock} size={assistantLayout[assistantLayout.dock]}
+            resize={(size) => setAssistantLayout((layout) => {
+              const next = clampAssistantSize(layout.dock, size);
+              return next === layout[layout.dock] ? layout : { ...layout, [layout.dock]: next };
+            })} />}
+          {assistantVisible && <aside id="assistant-panel" className="assistant-pane" aria-label="AI 建议">
+            {showAssistant && <>
+              <div className="assistant-heading">
+                <span><BrainCircuit size={15} /> AI 建议 · 中韩双语</span>
+                <div className="assistant-heading-actions">
+                  {dockControl}
+                  <button aria-label="关闭 AI 建议" className="icon-button" onClick={closeAssistant}><X size={16} /></button>
+                </div>
+              </div>
+              <AnswerEntries entries={assistant.entries} pending={assistant.pending} />
+              <form className="answer-form" onSubmit={(event) => { event.preventDefault(); if (askText.trim()) answerConversation(undefined, askText.trim()); }}>
+                <textarea aria-label="输入现场问题" placeholder="输入问题或继续追问…" rows={2} maxLength={2000} value={askText} onChange={(event) => setAskText(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                      event.preventDefault(); event.currentTarget.form?.requestSubmit();
+                    }
+                  }} />
+                {assistant.pending ? <button type="button" onClick={assistant.stop}>停止生成</button>
+                  : <button className="primary" type="submit" disabled={!askText.trim()}>发送</button>}
+              </form>
+            </>}
+            {meetingSummary && <section className="meeting-summary" aria-label="会议总结">
+              <div className="assistant-heading">
+                <span><FileText size={15} /> {meetingSummary.mode === "live" ? "会中总结" : "会后纪要"}</span>
+                <div className="assistant-heading-actions">
+                  {!showAssistant && dockControl}
+                  <button className="icon-button" aria-label="关闭会议总结" onClick={() => setMeetingSummary(undefined)}><X size={16} /></button>
+                </div>
+              </div>
+              <div className="meeting-summary-sections">
+                {meetingSummary.result.sections.map(({ title, items }) => <section key={title}>
+                  <h3>{title}</h3>{items.length ? <ul>{items.map((item, index) => <li key={index}>{item}</li>)}</ul> : <p>暂无</p>}
+                </section>)}
+              </div>
+            </section>}
+          </aside>}
+        </div>
+        <footer className="bottom-dock">
           <div className="control-panel">
             <div className="device-control">
-              <div className="mic-icon">
-                <Mic size={20} />
+              <div className="mic-icon" aria-hidden="true">
+                <Mic size={16} />
               </div>
-              <div>
-                <label htmlFor="microphone">音频输入</label>
+              <div className="device-meta">
+                <label className="sr-only" htmlFor="microphone">音频输入</label>
                 <div className="device-select">
                   <select
                     id="microphone"
@@ -543,35 +876,52 @@ function App() {
                         </option>
                       ))}
                   </select>
-                  <ChevronDown size={13} />
+                  <ChevronDown size={13} aria-hidden="true" />
                 </div>
               </div>
               <button
                 className="icon-button"
                 disabled={busy}
                 aria-label="刷新麦克风"
+                title="刷新麦克风列表"
                 onClick={() => void refreshDevices()}
               >
-                <RefreshCw size={14} />
+                <RefreshCw size={13} />
               </button>
-            </div>
-            <div className="meter">
-              <Volume2 size={15} />
-              <div>
-                {Array.from({ length: 16 }, (_, i) => (
-                  <i key={i} className={level * 100 > i * 2 ? "lit" : ""} />
-                ))}
+              <div className="meter" aria-hidden="true">
+                <Volume2 size={13} />
+                <div>
+                  {Array.from({ length: 16 }, (_, i) => (
+                    <i key={i} className={level * 100 > i * 2 ? "lit" : ""} />
+                  ))}
+                </div>
               </div>
             </div>
+            <section className="recording-panel" aria-label="本地录音">
+              <label className={`record-toggle${recordEnabled ? " enabled" : ""}`}>
+                <input type="checkbox" checked={recordEnabled} disabled={busy}
+                  onChange={(event) => setRecordEnabled(event.target.checked)} />
+                <span>同时录音（本地）</span>
+              </label>
+              {recordEnabled && state === "listening" && (
+                <span className="recording-live">● 正在录音</span>
+              )}
+              <button className="dock-link" onClick={() => setShowRecordings(true)}>
+                录音列表{recordings.length ? `（${recordings.length}）` : ""}
+              </button>
+              <button className="dock-link" onClick={() => void api?.openRecords().then((message) => { if (message) setError(message); }).catch(() => setError("无法打开记录文件夹。"))}>
+                打开本地记录
+              </button>
+            </section>
             <button
               className={`start-button ${busy ? "pause-button" : ""}`}
               disabled={!api}
               onClick={() => void (busy ? pause() : start())}
             >
               {busy ? (
-                <Pause size={17} />
+                <Pause size={15} />
               ) : (
-                <Play size={17} fill="currentColor" />
+                <Play size={15} fill="currentColor" />
               )}
               {state === "connecting"
                 ? "取消连接"
@@ -582,23 +932,6 @@ function App() {
                     : "开始翻译"}
             </button>
           </div>
-          <section className="recording-panel" aria-label="本地录音">
-            <button onClick={() => void api?.openRecords().then((message) => { if (message) setError(message); }).catch(() => setError("无法打开记录文件夹。"))}>打开本地记录</button>{" "}
-            <label><input type="checkbox" checked={recordEnabled} disabled={busy}
-              onChange={(event) => setRecordEnabled(event.target.checked)} /> 同时录音（本地）</label>
-            <span>{recordEnabled && state === "listening" ? "● 正在录音 · 暂停后自动保存，可试听" : "字幕自动存本地；录音开启后每次暂停自动保存"}</span>
-            {recordings.map((item) => <div className="recording-item" key={item.id}>
-              <span>{item.name} · {(item.blob.size / 1024 / 1024).toFixed(1)} MB · {item.saved ? "已保存" : "未保存"}</span>
-              <audio controls src={item.url} preload="metadata" />
-              <button disabled={!!savingRecording} onClick={() => void saveRecording(item.id, item.blob)}>
-                {savingRecording === item.id ? "保存中…" : "保存录音"}</button>
-              <button onClick={() => {
-                if (!item.saved && !window.confirm("放弃这段未保存的录音？")) return;
-                URL.revokeObjectURL(item.url);
-                setRecordings((items) => items.filter((recording) => recording.id !== item.id));
-              }}>移除</button>
-            </div>)}
-          </section>
           <div className="consent-line">
             <label>
               <input
@@ -612,17 +945,25 @@ function App() {
               </span>
             </label>
           </div>
-          <footer>
-            <span>
-              <ShieldCheck size={13} />
-              音频发送至 Soniox · 识别与翻译同步处理 · 密钥加密保存在本机
-            </span>
-            <span>
-              <Wifi size={13} />
-              {latency === undefined ? "等待首次翻译" : "Soniox 实时双语字幕"}
-            </span>
-          </footer>
-        </section>
+        </footer>
+        {showRecordings && <div className="modal-backdrop">
+          <section className="modal recordings-modal" role="dialog" aria-modal="true" aria-labelledby="recordings-title">
+            <button className="modal-close icon-button" aria-label="关闭录音列表" onClick={() => setShowRecordings(false)}><X size={18} /></button>
+            <h2 id="recordings-title">本地录音</h2>
+            {!recordings.length && <p>暂无本次录音。</p>}
+          {recordings.map((item) => <div className="recording-item" key={item.id}>
+            <span>{item.name} · {(item.blob.size / 1024 / 1024).toFixed(1)} MB · {item.saved ? "已保存" : "未保存"}</span>
+            <audio controls src={item.url} preload="metadata" />
+            <button disabled={!!savingRecording} onClick={() => void saveRecording(item.id, item.blob)}>
+              {savingRecording === item.id ? "保存中…" : "保存录音"}</button>
+            <button onClick={() => {
+              if (!item.saved && !window.confirm("放弃这段未保存的录音？")) return;
+              URL.revokeObjectURL(item.url);
+              setRecordings((items) => items.filter((recording) => recording.id !== item.id));
+            }}>移除</button>
+          </div>)}
+          </section>
+        </div>}
       </main>
       {showSettings && (
         <SettingsDialog
@@ -631,10 +972,43 @@ function App() {
           busy={busy}
           close={() => setShowSettings(false)}
           saved={(value) => {
-            setSettings(value);
+            applySettings(value);
             setShowSettings(false);
             setError("");
           }}
+        />
+      )}
+      {showAISettings && (
+        <SettingsDialog
+          api={api}
+          settings={settings}
+          busy={busy}
+          aiOnly
+          close={() => setShowAISettings(false)}
+          saved={(value) => {
+            applySettings(value);
+            setShowAISettings(false);
+            setError("");
+          }}
+        />
+      )}
+      {showVoiceprint && (
+        <VoiceprintDialog
+          api={api}
+          device={device}
+          enrolled={!!settings?.voiceprint}
+          close={() => setShowVoiceprint(false)}
+          updated={applySettings}
+        />
+      )}
+      {showWorkContext && (
+        <WorkContextDialog
+          api={api}
+          folder={settings?.workSource}
+          index={settings?.workIndex}
+          modelName={settings?.aiModel}
+          close={() => setShowWorkContext(false)}
+          updated={applySettings}
         />
       )}
       {showHelp && (
@@ -652,19 +1026,20 @@ function App() {
             >
               <X size={19} />
             </button>
-            <div className="eyebrow">QUICK START</div>
-            <h2 id="help-title">开始前的三件小事</h2>
+            <div className="eyebrow">USER GUIDE</div>
+            <h2 id="help-title">听译使用说明</h2>
             <ol className="help-list">
-              <li>
-                在「服务设置」中填写 Soniox API 密钥，用于韩中双向切换翻译。
-              </li>
-              <li>选择麦克风，获得对方对收音及云端处理的同意，再点击开始。</li>
-              <li>
-                尽量轮流说话，将麦克风放在双方之间。暂不区分说话人；默认自动识别中韩语并互译，也可手动选择方向。每次连接按翻译方向分别显示连续文本，不代表逐轮对话。
-              </li>
+              <li><strong>翻译服务：</strong>当前安装含每台 Mac 6 小时免费试用，可直接开始；也可在「服务设置」填写自己的 Soniox Key。选择职业/专业会加载本地中英韩日词库。</li>
+              <li><strong>语言模式：</strong>“中韩自动双向”适合中韩对话；其余模式会自动识别输入语言，只固定翻译为中文、韩语、英语或日语。</li>
+              <li><strong>开始收音：</strong>选择麦克风、确认已取得对方同意，再点击「开始翻译」。暂停后可更换语言、服务或设备。</li>
+              <li><strong>AI 建议：</strong>在「AI 模型」选择本地 Qwen 或外部厂商，填写 Key 后点「获取模型」并选择模型。手动模式下，点击「帮我回答」或按 ⌘/Ctrl + Enter。自动模式会在识别到一轮提问结束后给出建议。</li>
+              <li><strong>工作资料：</strong>「工作文件」用当前 AI 模型预读所选资料。看到「索引可用」即可结合已读取的信息回答。</li>
+              <li><strong>会议总结：</strong>会中可随时点「总结到目前为止」，暂停后可点「生成会后纪要」。</li>
+              <li><strong>隐私：</strong>本地模型不上传工作资料；云端模型会接收本次回答所需的文字和图像。API Key 使用系统安全存储加密。</li>
+              <li><strong>声纹：</strong>录入后保存在本机；当前版本尚未把实时字幕按声纹自动分离，不能假装已准确识别说话人。</li>
             </ol>
             <p className="modal-note">
-              暂停会停止收音和新请求；已上传的数据可能仍在服务端处理。未定稿语音不会保留。断网后点击继续，缺失语音不会补录。字幕自动保存在本地「文稿/听译记录」，关闭窗口不会删除历史文件。临时字幕可能修订；每次连接的原文与译文分别连续更新，不按句强行对齐。
+              暂停会停止收音和新请求；断网期间的语音不会补录。字幕自动保存到本地「文稿/听译记录」。字幕按发言时间排列，译文到达时补到对应发言下方。
             </p>
             <button className="primary full" onClick={() => setShowHelp(false)}>
               知道了
@@ -694,35 +1069,316 @@ function App() {
     </div>
   );
 }
+function WorkContextDialog({ api, folder, index, modelName, close, updated }: {
+  api?: DesktopAPI;
+  folder?: string;
+  index?: WorkIndexStatus;
+  modelName?: string;
+  close: () => void;
+  updated: (settings: SettingsStatus) => void;
+}) {
+  const [context, setContext] = useState<WorkContext>();
+  const [loading, setLoading] = useState(false);
+  const [model, setModel] = useState<LocalModelStatus>();
+  const [analysis, setAnalysis] = useState<WorkAnalysis>();
+  const [question, setQuestion] = useState("");
+  const questions = useAnswerThread(api);
+  const [selecting, setSelecting] = useState(false);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [error, setError] = useState("");
+  const ready = !!folder && (!index || index.state === "ready");
+  useEffect(() => {
+    if (!api || !ready) { setLoading(false); return; }
+    let current = true;
+    setLoading(true);
+    setError("");
+    void api.readWorkContext().then((value) => {
+      if (current) setContext(value);
+    }).catch((err) => {
+      if (current) setError(microphoneError(err));
+    }).finally(() => {
+      if (current) setLoading(false);
+    });
+    return () => { current = false; };
+  }, [api, folder, ready, index]);
+  useEffect(() => {
+    setContext(undefined);
+    setAnalysis(undefined);
+    questions.clear();
+    setQuestion("");
+  }, [folder]);
+  useEffect(() => { void api?.localModelStatus().then(setModel); }, [api]);
+  async function selectFolder() {
+    if (!api || selecting) return;
+    setSelecting(true);
+    setError("");
+    try { updated(await api.chooseWorkSource()); }
+    catch (err) { setError(microphoneError(err)); }
+    finally { setSelecting(false); }
+  }
+  return <div className="modal-backdrop">
+    <section className="modal work-context-modal" role="dialog" aria-modal="true" aria-labelledby="work-context-title">
+      <div className="work-context-header">
+        <button className="modal-close icon-button" aria-label="关闭工作文件" onClick={close}><X size={19} /></button>
+        <h2 id="work-context-title">本地工作文件</h2>
+        <div className="work-folder-controls">
+          <button className="primary" disabled={!api || selecting} onClick={() => void selectFolder()}>
+            <FolderOpen size={15} />{folder ? "更换文件夹" : "选择文件夹"}
+          </button>
+          {folder && <button disabled={selecting} onClick={async () => {
+            if (!api) return;
+            try { updated(await api.disconnectWorkSource()); setContext(undefined); }
+            catch (err) { setError(microphoneError(err)); }
+          }}>断开文件夹</button>}
+        </div>
+        {folder && <p className="work-folder-path" title={folder}>{folder}</p>}
+        {error && <p role="alert" className="form-error">{error}</p>}
+      </div>
+      <div className="work-context-body">
+      <p>用{modelName ? ` ${modelName} ` : "当前 AI 模型"}预读所选资料。使用云端模型时，读取所需的内容会发送给所选服务。</p>
+      {!folder ? <div className="work-source-empty">
+        <FileText size={34} />
+        <strong>选择 Obsidian Vault 或工作资料文件夹</strong>
+      </div> : <>
+        <div className="work-source-toolbar">
+          <div role="status"><strong>{index?.state === "indexing"
+            ? index.total ? `${index.usingModel ? "正在用当前模型预读" : "正在建立索引"} ${index.done} / ${index.total}` : "正在查找资料…"
+            : index?.state === "error" ? index.message : index ? `索引可用 · ${index.total - index.unreadable} 个文件` : "资料索引"}</strong>
+            {index?.details && <span>模型已预读 {index.details.modelRead} 个文件
+              {!!index.details.partial && ` · ${index.details.partial} 个部分读取`}
+              {!!index.details.skipped && ` · ${index.details.skipped} 项格式未接入或应用目录已略过`}
+            </span>}
+            {!!index?.unreadable && <span>{index.unreadable} 个文件读取失败</span>}
+            {ready && context && <span>{context.source} · 更新于 {new Date(context.modifiedAt).toLocaleString("zh-CN", { hour12: false })}</span>}
+          </div>
+          <button disabled={!api || loading || index?.state === "indexing"} onClick={async () => {
+            try { await api?.refreshWorkIndex(); }
+            catch (err) { setError(microphoneError(err)); }
+          }}><RefreshCw size={14} />{index?.usingModel ? "更新索引" : "用当前模型预读"}</button>
+        </div>
+        {index?.details && (index.details.issues.length > 0 || index.details.skippedFormats.length > 0) && (
+          <details className="work-index-issues">
+            <summary>查看读取情况</summary>
+            {!!index.details.skippedFormats.length && <p>已略过 {index.details.skippedFormats.map(({ format, count }) => `${format}（${count}）`).join("、")}</p>}
+            <ul>{index.details.issues.map(({ source, reason }) => <li key={source}><strong>{source}</strong> · {reason}</li>)}</ul>
+          </details>
+        )}
+        <section className="work-question">
+          <div className="work-question-head">
+            <label className="field-label" htmlFor="work-question">根据工作资料提问</label>
+            {!!questions.entries.length && <button aria-label="关闭资料回答" onClick={questions.clear}><X size={14} />关闭回答</button>}
+          </div>
+          {!!questions.entries.length && <AnswerEntries entries={questions.entries} pending={questions.pending} />}
+          <form className="answer-form" onSubmit={(event) => {
+            event.preventDefault();
+            if (!api || !ready || questions.pending || !question.trim()) return;
+            const text = question.trim();
+            setQuestion("");
+            void questions.ask(text, (id, history) => api.askWorkContext(text, id, history));
+          }}>
+            <textarea id="work-question" rows={2} maxLength={2000} value={question} placeholder="输入问题或继续追问…"
+              onChange={(event) => setQuestion(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault(); event.currentTarget.form?.requestSubmit();
+                }
+              }} />
+            {questions.pending ? <button type="button" onClick={questions.stop}>停止生成</button>
+              : <button className="primary" type="submit" disabled={!api || !ready || !question.trim()}>提问</button>}
+          </form>
+        </section>
+        <div className={`local-model-status ${model?.available ? "ready" : ""}`}>
+          <BrainCircuit size={17} />
+          <span><strong>{model?.model ?? "检查本地模型…"}</strong>{model?.message}</span>
+          <button disabled={!ready || !model?.available || analyzing} onClick={async () => {
+            if (!api) return;
+            setAnalyzing(true); setError("");
+            try { setAnalysis(await api.analyzeWorkContext()); }
+            catch (err) { setError(microphoneError(err)); }
+            finally { setAnalyzing(false); }
+          }}>{analyzing ? "正在分析…" : "本地 AI 总结"}</button>
+        </div>
+        {analysis && <div className="work-analysis">
+          <div className="analysis-title"><BrainCircuit size={16} /><strong>Qwen 工作总结</strong><span>来源：{analysis.source}</span></div>
+          {analysis.overview && <p>{analysis.overview}</p>}
+          {([
+            ["已完成", analysis.completed], ["关键决策", analysis.decisions],
+            ["阻塞 / 风险", analysis.risks], ["下一步", analysis.nextSteps],
+            ["需要确认 / 配合", analysis.needsConfirmation],
+          ] as [string, string[]][]).filter(([, items]) => items.length).map(([title, items]) =>
+            <section key={title}><h3>{title}</h3><ul>{items.map((item, index) => <li key={index}>{item}</li>)}</ul></section>)}
+        </div>}
+        {ready && context && <div className="work-sections">
+          {context.sections.map((section, index) => <article key={`${section.title}-${index}`}>
+            <h3>{section.title}</h3><pre>{section.content}</pre>
+          </article>)}
+          <details><summary>本次检索到的最近文件</summary>
+            <ul>{context.recentSources.map((source) => <li key={source}>{source}</li>)}</ul>
+          </details>
+        </div>}
+      </>}
+      </div>
+    </section>
+  </div>;
+}
+function joinPcm(chunks: ArrayBuffer[]) {
+  const size = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const output = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    output.set(new Uint8Array(chunk), offset);
+    offset += chunk.byteLength;
+  }
+  return output.buffer;
+}
+
+function voiceEnergy(data: ArrayBuffer) {
+  const samples = new Int16Array(data);
+  let sum = 0;
+  for (const sample of samples) sum += (sample / 32768) ** 2;
+  return Math.sqrt(sum / samples.length);
+}
+
+function VoiceprintDialog({ api, device, enrolled, close, updated }: {
+  api?: DesktopAPI;
+  device: string;
+  enrolled: boolean;
+  close: () => void;
+  updated: (settings: SettingsStatus) => void;
+}) {
+  const [step, setStep] = useState(0);
+  const [seconds, setSeconds] = useState(0);
+  const [processing, setProcessing] = useState(false);
+  const [error, setError] = useState("");
+  const [level, setLevel] = useState(0);
+  const mic = useRef<Microphone | null>(null);
+  const run = useRef(0);
+  const active = step > 0 || processing;
+  useEffect(() => () => { run.current++; mic.current?.stop(); }, []);
+
+  async function enroll() {
+    if (!api) return;
+    const current = ++run.current;
+    setError(""); setStep(1); setSeconds(6);
+    let collector: ArrayBuffer[] | undefined;
+    const microphone = new Microphone(
+      (frame) => collector?.push(frame), setLevel,
+      () => setError("麦克风已断开，请重新录入。"),
+    );
+    mic.current = microphone;
+    try {
+      const sampleRate = await microphone.prepare(device);
+      await microphone.resume();
+      const samples: ArrayBuffer[] = [];
+      for (let index = 0; index < 3; index++) {
+        if (current !== run.current) return;
+        setStep(index + 1); collector = [];
+        for (let remaining = 6; remaining > 0; remaining--) {
+          setSeconds(remaining);
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+        const sample = joinPcm(collector);
+        collector = undefined;
+        if (voiceEnergy(sample) < 0.008) throw new Error("声音太小，请靠近麦克风并自然朗读。 ");
+        samples.push(sample);
+        if (index < 2) await new Promise((resolve) => setTimeout(resolve, 700));
+      }
+      microphone.stop(); mic.current = null;
+      setStep(0); setProcessing(true);
+      updated(await api.enrollVoiceprint(samples, sampleRate));
+      setProcessing(false);
+    } catch (err) {
+      microphone.stop(); mic.current = null;
+      setStep(0); setProcessing(false); setLevel(0);
+      setError(microphoneError(err));
+    }
+  }
+
+  function cancel() {
+    run.current++; mic.current?.stop(); mic.current = null;
+    setStep(0); setProcessing(false); setLevel(0);
+  }
+
+  return <div className="modal-backdrop">
+    <section className="modal voiceprint-modal" role="dialog" aria-modal="true" aria-labelledby="voiceprint-title">
+      <button className="modal-close icon-button" aria-label="关闭声纹录入" disabled={active}
+        onClick={close}><X size={19} /></button>
+      <div className="settings-icon"><Fingerprint size={23} /></div>
+      <h2 id="voiceprint-title">录入我的声纹</h2>
+      <p>分三段自然朗读，每段 6 秒。请使用以后开会时相同的麦克风，并保持环境安静。</p>
+      <div className={`voiceprint-status ${step ? "recording" : ""}`}>
+        <Fingerprint size={38} />
+        {step ? <><strong>第 {step}/3 段 · {seconds} 秒</strong><span>请持续自然说话，不必读固定内容</span></>
+          : processing ? <><strong>正在本机生成声纹…</strong><span>首次使用需要下载本地模型，请稍候</span></>
+          : <><strong>{enrolled ? "声纹已录入" : "尚未录入声纹"}</strong><span>原始录音处理后立即丢弃，只保存加密特征</span></>}
+      </div>
+      {step > 0 && <div className="voiceprint-meter" aria-label="输入音量">
+        <i style={{ width: `${Math.min(100, level * 900)}%` }} />
+      </div>}
+      <p className="modal-note"><ShieldCheck size={14} /> 声纹只保存在这台 Mac，不会发送至 Soniox、Grok 或其他服务。</p>
+      {error && <p role="alert" className="form-error">{error}</p>}
+      <div className="modal-actions">
+        {active ? <button onClick={cancel}>取消录入</button> : <>
+          {enrolled && <button className="danger" onClick={async () => {
+            if (!api || !window.confirm("删除已录入的声纹？删除后需要重新录入。")) return;
+            try { updated(await api.deleteVoiceprint()); } catch (err) { setError(microphoneError(err)); }
+          }}>删除声纹</button>}
+          <button className="primary" disabled={!api} onClick={() => void enroll()}>
+            {enrolled ? "重新录入" : "开始录入"}
+          </button>
+        </>}
+      </div>
+    </section>
+  </div>;
+}
 function SettingsDialog({
   api,
   settings,
   busy,
   close,
   saved,
+  aiOnly = false,
 }: {
   api?: DesktopAPI;
   settings?: SettingsStatus;
   busy: boolean;
   close: () => void;
   saved: (settings: SettingsStatus) => void;
+  aiOnly?: boolean;
 }) {
   const [sonioxKey, setSoniox] = useState("");
   const [role, setRole] = useState(settings?.role ?? "");
+  const [profession, setProfession] = useState<string>(() => professionPresets.find((item) => item.name === settings?.role)?.id ?? "custom");
   const [terms, setTerms] = useState(settings?.terms ?? "");
+  const [aiProvider, setAiProvider] = useState(settings?.aiProvider ?? "ollama");
+  const [aiBaseUrl, setAiBaseUrl] = useState(settings?.aiBaseUrl ?? "http://127.0.0.1:11434/v1");
+  const [aiModel, setAiModel] = useState(settings?.aiModel ?? "qwen3.8:27b");
+  const [aiApiKey, setAiApiKey] = useState("");
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [aiVendor, setAiVendor] = useState(() => settings?.aiProvider === "ollama" ? "ollama" :
+    aiProviders.find((provider) => provider.id !== "ollama" && provider.id !== "custom" && provider.baseUrl === settings?.aiBaseUrl)?.id ?? "custom");
   useEffect(() => {
     setRole(settings?.role ?? "");
+    setProfession(professionPresets.find((item) => item.name === settings?.role)?.id ?? "custom");
     setTerms(settings?.terms ?? "");
-  }, [settings?.role, settings?.terms]);
+    setAiProvider(settings?.aiProvider ?? "ollama");
+    setAiBaseUrl(settings?.aiBaseUrl ?? "http://127.0.0.1:11434/v1");
+    setAiModel(settings?.aiModel ?? "qwen3.8:27b");
+    setAiVendor(settings?.aiProvider === "ollama" ? "ollama" :
+      aiProviders.find((provider) => provider.id !== "ollama" && provider.id !== "custom" && provider.baseUrl === settings?.aiBaseUrl)?.id ?? "custom");
+  }, [settings?.role, settings?.terms, settings?.aiProvider, settings?.aiBaseUrl, settings?.aiModel]);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const activeProfession = professionPresets.find((item) => item.id === profession);
+  const termCount = terms.split(/[,\n，]/).map((term) => term.trim()).filter(Boolean).length;
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!api) return;
     setSaving(true);
     setError("");
     try {
-      saved(await api.saveSettings({ sonioxKey, role, terms }));
+      saved(await api.saveSettings({ sonioxKey, role, terms, aiProvider, aiBaseUrl, aiModel, aiApiKey }));
     } catch (err) {
       setError(microphoneError(err));
     } finally {
@@ -747,25 +1403,97 @@ function SettingsDialog({
         <div className="settings-icon">
           <Settings2 size={23} />
         </div>
-        <h2 id="settings-title">连接翻译服务</h2>
-        <p>使用你自己的 API 密钥，服务费用由对应账户承担。</p>
+        <h2 id="settings-title">{aiOnly ? "AI 模型设置" : "连接翻译服务"}</h2>
+        <p>{aiOnly ? "选择厂商并自动拉取可用模型，也可以手动填写模型 ID。" : "留空 Soniox Key 时使用 6 小时免费试用，填写后使用你自己的语音额度。"}</p>
         <form onSubmit={(e) => void submit(e)}>
+          {!aiOnly && <>
           <label className="field-label" htmlFor="soniox">
-            Soniox API Key {settings?.soniox && <span><Check size={12} />已保存</span>}
+            Soniox API Key（可选） {settings?.soniox && <span><Check size={12} />已保存</span>}
           </label>
           <input autoFocus id="soniox" type="password" autoComplete="off"
-            placeholder={settings?.soniox ? "留空保留已保存的密钥" : "用于韩中实时识别与翻译"}
+            placeholder={settings?.soniox ? "留空保留已保存的密钥" : "留空使用 6 小时免费试用"}
             value={sonioxKey} onChange={(e) => setSoniox(e.target.value)} disabled={busy} />
           <p className="modal-note">stt-rt-v5 · 默认自动双向中韩互译</p>
-          <label className="field-label" htmlFor="role">岗位 / 交流背景（可选）</label>
-          <textarea id="role" rows={2} maxLength={1000} value={role}
-            placeholder="例如：AI 产品经理面试，讨论项目经历和产品设计"
-            onChange={(e) => setRole(e.target.value)} disabled={busy} />
-          <label className="field-label" htmlFor="terms">专业术语（可选）</label>
-          <textarea id="terms" rows={3} maxLength={3000} value={terms}
+          <p className="modal-note env-note">
+            <ShieldCheck size={14} />
+            Soniox 语音接口已内置。免费试用无需填写 Key；自有 Key 也可在环境文件填写。
+            {api && <button type="button" onClick={() => void api.openEnvFile()}>打开 .env</button>}
+          </p>
+          <label className="field-label" htmlFor="profession">职业 / 专业（可选）</label>
+          <select id="profession" value={profession} onChange={(event) => {
+            const id = event.target.value;
+            setProfession(id);
+            const preset = professionPresets.find((item) => item.id === id);
+            if (preset) { setRole(preset.name); setTerms(professionTerms(preset)); }
+            else setRole("");
+          }} disabled={busy}>
+            {professionPresets.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            <option value="custom">自定义职业 / 专业</option>
+          </select>
+          {activeProfession && <div className="glossary-summary">
+            <div><strong>本地专业词库</strong><span>{professionTermCount(activeProfession)} 个词条 · 中文 / English / 한국어 / 日本語</span></div>
+            <button type="button" disabled={busy} onClick={() => setTerms(professionTerms(activeProfession))}>重新加载词库</button>
+            <p>{professionCategories(activeProfession).join(" · ")}</p>
+          </div>}
+          {profession === "custom" && <>
+            <label className="field-label" htmlFor="role">自定义职业 / 专业名称</label>
+            <input id="role" maxLength={1000} value={role}
+              placeholder="例如：建筑设计、国际贸易、计算机视觉"
+              onChange={(e) => setRole(e.target.value)} disabled={busy} />
+          </>}
+          <label className="field-label" htmlFor="terms">专业术语（可选） <span>{termCount} 条</span></label>
+          <textarea id="terms" rows={6} maxLength={10000} value={terms}
             placeholder="每行一个，或用逗号分隔，例如 RAG、Figma、프로덕트 매니저"
             onChange={(e) => setTerms(e.target.value)} disabled={busy} />
-          <p className="modal-note">背景和术语会随开始翻译发送至 Soniox；留空也可使用。</p>
+          <p className="modal-note">预设词库保存在应用本地，可继续增删术语。开始翻译时，职业背景和术语会发送至 Soniox。</p>
+          </>}
+          <label className="field-label" htmlFor="ai-provider">模型厂商</label>
+          <select id="ai-provider" value={aiVendor} onChange={(event) => {
+            const vendor = event.target.value as typeof aiProviders[number]["id"];
+            const preset = aiProviders.find((provider) => provider.id === vendor)!;
+            setAiVendor(vendor);
+            setAvailableModels([]);
+            setAiProvider(vendor === "ollama" ? "ollama" : vendor === "anthropic" ? "anthropic" : "compatible");
+            if (preset.baseUrl) setAiBaseUrl(preset.baseUrl);
+            if (preset.model) setAiModel(preset.model);
+          }} disabled={busy}>
+            {aiProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
+          </select>
+          {aiVendor !== "ollama" && <>
+            <label className="field-label" htmlFor="ai-base-url">API Base URL</label>
+            <input id="ai-base-url" value={aiBaseUrl} placeholder="https://api.example.com/v1"
+              onChange={(event) => setAiBaseUrl(event.target.value)} disabled={busy} />
+          </>}
+          <label className="field-label" htmlFor="ai-model">模型名称</label>
+          <div className="model-picker">
+            {availableModels.length ? <select id="ai-model" value={availableModels.includes(aiModel) ? aiModel : ""}
+              onChange={(event) => setAiModel(event.target.value)} disabled={busy}>
+              {!availableModels.includes(aiModel) && <option value="">选择模型</option>}
+              {availableModels.map((model) => <option key={model} value={model}>{model}</option>)}
+            </select> : <input id="ai-model" value={aiModel} placeholder={aiVendor === "ollama" ? "qwen3.8:27b" : "填写或自动获取模型"}
+              onChange={(event) => setAiModel(event.target.value)} disabled={busy} />}
+            <button type="button" disabled={!api || busy || loadingModels || (aiVendor !== "ollama" && !aiApiKey.trim() && !settings?.aiApiKey)}
+              onClick={async () => {
+                if (!api) return;
+                setLoadingModels(true); setError("");
+                try {
+                  const models = await api.listAIModels({ aiProvider, aiBaseUrl, aiApiKey });
+                  if (!models.length) throw new Error("服务没有返回可选择的模型。");
+                  setAvailableModels(models);
+                  if (!models.includes(aiModel)) setAiModel(models[0]);
+                } catch (err) { setError(microphoneError(err)); }
+                finally { setLoadingModels(false); }
+              }}>{loadingModels ? "获取中…" : "获取模型"}</button>
+          </div>
+          {aiVendor !== "ollama" && <>
+            <label className="field-label" htmlFor="ai-api-key">
+              AI API Key {settings?.aiApiKey && <span><Check size={12} />已保存</span>}
+            </label>
+            <input id="ai-api-key" type="password" autoComplete="off"
+              placeholder={settings?.aiApiKey ? "留空保留已保存的密钥" : "API 密钥"}
+              value={aiApiKey} onChange={(event) => setAiApiKey(event.target.value)} disabled={busy} />
+          </>}
+          <p className="modal-note">选择云端 API 时，提问所需的工作记录片段会发送给该服务。</p>
           <p className="modal-note">
             <ShieldCheck size={14} />
             密钥由系统安全存储加密，不会写入代码或字幕。
@@ -783,7 +1511,9 @@ function SettingsDialog({
               !api ||
               busy ||
               saving ||
-              (!sonioxKey.trim() && !settings?.soniox)
+              (!aiOnly && !sonioxKey.trim() && !settings?.soniox && !settings?.trial) ||
+              !aiModel.trim() ||
+              (aiProvider !== "ollama" && (!aiBaseUrl.trim() || (!aiApiKey.trim() && !settings?.aiApiKey)))
             }
           >
             {saving ? "正在保存…" : "保存设置"}

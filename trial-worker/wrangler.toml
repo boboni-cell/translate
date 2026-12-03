@@ -1,0 +1,11 @@
+name = "translate-trial"
+main = "src/index.js"
+compatibility_date = "2026-11-24"
+account_id = "f1f0828ffb94978a8e4f605a3fae38ba"
+
+[vars]
+TRIAL_LIMIT_SECONDS = "21600"
+
+[[kv_namespaces]]
+binding = "TRIAL_KV"
+id = "7f043179c41c41859589712afc29745e"

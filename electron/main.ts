@@ -8,15 +8,20 @@ import {
   session,
   shell,
 } from "electron";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { mkdirSync, writeFileSync, renameSync } from "node:fs";
+import { chmod, copyFile, mkdir, readFile, writeFile, rm, realpath, rename } from "node:fs/promises";
+import { existsSync, mkdirSync, writeFileSync, renameSync, watch, type FSWatcher } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import { serviceError } from "./translation.js";
-import { BilingualTranscript, sonioxConfig, sonioxContext, SonioxTranscript, type SonioxResponse } from "./soniox.js";
-import type { Settings, SettingsStatus, SessionEvent } from "./types.js";
+import { sonioxConfig, sonioxContext, SonioxTurns, type SonioxResponse } from "./soniox.js";
+import type { AIModelQuery, Settings, SettingsStatus, SessionEvent, TranslationMode, WorkIndexStatus, WorkAnswer } from "./types.js";
+import { createVoiceprint, type Voiceprint } from "./speaker.js";
+import { WorkIndex } from "./work-context.js";
+import { analyzeWorkContext, localModelStatus } from "./ollama.js";
+import { analyzeConversation, askWorkQuestion, listAIModels, summarizeMeeting, readWorkWithAI, readWorkAudio, warmAnswerModel } from "./ai.js";
+import { endTrialLease, requestTrialLease, type TrialLease } from "./trial.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let window: BrowserWindow;
@@ -28,13 +33,30 @@ app.on("second-instance", () => {
     window.focus();
   }
 });
-let settings: Settings = { sonioxKey: "", role: "", terms: "" };
+let settings: Settings = {
+  sonioxKey: "", role: "", terms: "", aiProvider: "ollama",
+  aiBaseUrl: "http://127.0.0.1:11434/v1", aiModel: "qwen3.8:27b", aiApiKey: "",
+};
 let socket: WebSocket | undefined;
 let keepAlive: ReturnType<typeof setInterval> | undefined;
 let heartbeat: ReturnType<typeof setInterval> | undefined;
 let lastPong = 0;
 let active = false;
 let connectionGeneration = 0;
+let voiceprint: Voiceprint | undefined;
+let workSource: {
+  index: WorkIndex;
+  status: WorkIndexStatus;
+  watcher?: FSWatcher;
+  timer?: ReturnType<typeof setTimeout>;
+  refreshing?: Promise<void>;
+  pending: boolean;
+  usingModel: boolean;
+  controller: AbortController;
+} | undefined;
+let workIndexRevision = 0;
+let trialLease: TrialLease | undefined;
+let trialStartedAt = 0;
 
 let archiveId = randomUUID();
 const archivedSegments = new Map<string, Record<string, unknown>>();
@@ -56,7 +78,11 @@ function flushArchive() {
   }
 }
 const emit = (event: SessionEvent) => {
-  if (event.type === "segment" || event.type === "translation") {
+  if (event.type === "turn") {
+    archivedSegments.set(event.id, { id: event.id, original: event.original, timestamp: event.timestamp,
+      sourceLanguage: event.sourceLanguage, translation: event.translation });
+    if (!archiveTimer) archiveTimer = setTimeout(flushArchive, 1000);
+  } else if (event.type === "segment" || event.type === "translation") {
     const previous = archivedSegments.get(event.id) ?? {};
     archivedSegments.set(event.id, { ...previous, ...(event.type === "segment"
       ? { id: event.id, original: event.original, timestamp: event.timestamp, sourceLanguage: event.sourceLanguage }
@@ -67,12 +93,204 @@ const emit = (event: SessionEvent) => {
 };
 const settingsPath = () =>
   path.join(app.getPath("userData"), "credentials.enc");
+const envPath = () => path.join(app.getPath("userData"), ".env");
+const voiceprintPath = () => path.join(app.getPath("userData"), "voiceprint.enc");
+const workSourcePath = () => path.join(app.getPath("userData"), "work-source.json");
+async function ensureEnvFile() {
+  if (existsSync(envPath())) return;
+  await mkdir(app.getPath("userData"), { recursive: true, mode: 0o700 });
+  const template = app.isPackaged
+    ? path.join(process.resourcesPath, ".env.example")
+    : path.join(app.getAppPath(), ".env.example");
+  try { await copyFile(template, envPath()); await chmod(envPath(), 0o600); }
+  catch { await writeFile(envPath(), "# Fill only the Soniox API key.\nSONIOX_API_KEY=\n", { mode: 0o600 }); }
+}
+async function sonioxKeyFromEnv() {
+  const direct = process.env.SONIOX_API_KEY?.trim();
+  if (direct) return direct;
+  try {
+    const text = await readFile(envPath(), "utf8");
+    const line = text.split(/\r?\n/).find((item) => /^\s*SONIOX_API_KEY\s*=/.test(item));
+    return line?.replace(/^\s*SONIOX_API_KEY\s*=\s*/, "").trim().replace(/^(['"])(.*)\1$/, "$2");
+  } catch { return ""; }
+}
 const status = (): SettingsStatus => ({
   soniox: !!settings.sonioxKey,
+  trial: true,
   role: settings.role,
   terms: settings.terms,
   secureStorage: safeStorage.isEncryptionAvailable(),
+  voiceprint: !!voiceprint,
+  workSource: workSource?.index.folder,
+  workIndex: workSource?.status,
+  workIndexRevision,
+  aiProvider: settings.aiProvider,
+  aiBaseUrl: settings.aiBaseUrl,
+  aiModel: settings.aiModel,
+  aiApiKey: !!settings.aiApiKey,
 });
+function publishWorkIndex() {
+  workIndexRevision++;
+  if (window && !window.isDestroyed()) emit({
+    type: "work-index", folder: workSource?.index.folder ?? "",
+    revision: workIndexRevision, index: workSource?.status,
+  });
+}
+function setWorkSource(folder?: string, usingModel = false) {
+  workSource?.controller.abort();
+  workSource?.watcher?.close();
+  clearTimeout(workSource?.timer);
+  const controller = new AbortController();
+  const selectedModel = { ...settings };
+  let acceptsAudio = selectedModel.aiProvider === "compatible" && !!selectedModel.aiApiKey;
+  const cacheKey = createHash("sha256").update(JSON.stringify([
+    "work-index-v1", folder, selectedModel.aiProvider, selectedModel.aiBaseUrl, selectedModel.aiModel,
+  ])).digest("hex");
+  workSource = folder ? {
+    index: new WorkIndex(folder, usingModel ? {
+      signal: controller.signal,
+      cache: path.join(app.getPath("userData"), "work-index", cacheKey),
+      modelCache: path.join(app.getPath("userData"), "work-speech-model"),
+      readAudio: async (source, wav) => {
+        if (!acceptsAudio) return;
+        try { return await runIndexRequest(controller.signal, (signal) => readWorkAudio(source, wav, selectedModel, signal)); }
+        catch {
+          controller.signal.throwIfAborted();
+          acceptsAudio = false;
+        }
+      },
+      read: (source, material, visuals) => {
+        if (selectedModel.aiProvider !== "ollama" && !selectedModel.aiApiKey)
+          return Promise.reject(new Error("请在 AI 模型设置中填写 API Key"));
+        return runIndexRequest(controller.signal, (signal) => readWorkWithAI(source, material, visuals, selectedModel, signal));
+      },
+    } : undefined),
+    pending: false, usingModel, controller,
+    status: { state: "indexing", done: 0, total: 0, unreadable: 0, usingModel },
+  } : undefined;
+  publishWorkIndex();
+  if (workSource) void refreshWorkIndex(workSource);
+}
+let workSourceChange = Promise.resolve();
+function saveWorkSource(folder?: string, expected?: typeof workSource) {
+  const change = workSourceChange.then(async () => {
+    if (expected && workSource !== expected) return;
+    if (folder) {
+      const temporary = workSourcePath() + ".tmp";
+      await writeFile(temporary, JSON.stringify({ path: folder, usingModel: true }), { mode: 0o600 });
+      await rename(temporary, workSourcePath());
+    } else {
+      await rm(workSourcePath(), { force: true });
+    }
+    setWorkSource(folder, !!folder);
+  });
+  workSourceChange = change.catch(() => {});
+  return change;
+}
+
+function refreshWorkIndex(source: NonNullable<typeof workSource>, retryIncomplete = false): Promise<void> {
+  if (source.refreshing) {
+    source.pending = true;
+    return source.refreshing;
+  }
+  if (!source.watcher) {
+    try {
+      const watcher = watch(source.index.folder, { recursive: true }, () => {
+        if (workSource !== source) return;
+        clearTimeout(source.timer);
+        source.timer = setTimeout(() => void refreshWorkIndex(source), 400);
+      });
+      source.watcher = watcher;
+      watcher.on("error", () => {
+        watcher.close();
+        source.watcher = undefined;
+      });
+    } catch { /* A manual refresh can retry a folder that is unavailable. */ }
+  }
+  source.refreshing = (async () => {
+    do {
+      source.pending = false;
+      source.status = { state: "indexing", done: 0, total: 0, unreadable: 0, usingModel: source.usingModel };
+      publishWorkIndex();
+      try {
+        const { total, unreadable, details } = await source.index.refresh((done, total, unreadable, details) => {
+          if (workSource !== source) return;
+          source.status = { state: "indexing", done, total, unreadable, usingModel: source.usingModel, details };
+          publishWorkIndex();
+        }, retryIncomplete);
+        const result = { done: total, total, unreadable, details, usingModel: source.usingModel };
+        source.status = total > unreadable
+          ? { state: "ready", ...result }
+          : { state: "error", ...result, message: "文件夹中没有可索引的资料。" };
+      } catch {
+        source.status = { ...source.status, state: "error", message: "无法读取资料文件夹，请检查路径和权限后重试。" };
+      }
+      if (workSource === source) publishWorkIndex();
+    } while (workSource === source && source.pending);
+    source.refreshing = undefined;
+  })();
+  return source.refreshing;
+}
+function connectedIndex() {
+  if (!workSource) throw new Error("请先选择工作记录文件夹。");
+  if (workSource.status.state !== "ready") throw new Error(workSource.status.message ?? "正在建立资料索引，请稍候。");
+  return workSource.index;
+}
+function ensureAIConfigured() {
+  if (settings.aiProvider !== "ollama" && !settings.aiApiKey)
+    throw new Error("请先在服务设置中填写 AI API Key。");
+}
+
+const answerControllers = new Map<string, AbortController>();
+let indexRequest: AbortController | undefined;
+let resumeIndex: (() => void) | undefined;
+let indexMayRun = Promise.resolve();
+
+async function runIndexRequest(signal: AbortSignal, run: (signal: AbortSignal) => Promise<string>) {
+  while (true) {
+    await indexMayRun;
+    signal.throwIfAborted();
+    if (answerControllers.size) continue;
+    const request = new AbortController();
+    indexRequest = request;
+    try {
+      return await run(AbortSignal.any([signal, request.signal]));
+    } catch (error) {
+      if (!request.signal.aborted || signal.aborted) throw error;
+    } finally {
+      if (indexRequest === request) indexRequest = undefined;
+    }
+  }
+}
+
+async function runAnswer(request: unknown, run: (update?: (answer: WorkAnswer) => void, signal?: AbortSignal) => Promise<WorkAnswer>) {
+  const publish = typeof request === "string" && !!request && request.length <= 64;
+  const id = publish ? request : randomUUID();
+  const controller = new AbortController();
+  if (!answerControllers.size) indexMayRun = new Promise<void>((resolve) => { resumeIndex = resolve; });
+  answerControllers.get(id)?.abort();
+  answerControllers.set(id, controller);
+  indexRequest?.abort();
+  try {
+    return await run(publish ? (answer) => {
+      if (!controller.signal.aborted) emit({ type: "answer-progress", requestId: id, answer });
+    } : undefined, controller.signal);
+  } finally {
+    if (answerControllers.get(id) === controller) answerControllers.delete(id);
+    if (!answerControllers.size) { resumeIndex?.(); resumeIndex = undefined; }
+  }
+}
+
+let warmingModel: string | undefined;
+async function warmLocalAnswer() {
+  if (settings.aiProvider !== "ollama" || warmingModel === settings.aiModel) return;
+  const config = settings;
+  warmingModel = config.aiModel;
+  try { await warmAnswerModel(config); }
+  catch { /* The first question reports model connection errors. */ }
+  finally { if (warmingModel === config.aiModel) warmingModel = undefined; }
+}
+
 function stopSocket() {
   connectionGeneration++;
   active = false;
@@ -81,6 +299,12 @@ function stopSocket() {
   const old = socket;
   socket = undefined;
   old?.terminate();
+  if (trialLease) {
+    const elapsed = (Date.now() - trialStartedAt) / 1000;
+    void endTrialLease(trialLease, elapsed);
+    trialLease = undefined;
+    trialStartedAt = 0;
+  }
 }
 function pause() {
   stopSocket();
@@ -93,13 +317,11 @@ function fail(message: string) {
   emit({ type: "interim", text: "" });
   emit({ type: "status", state: "error", message });
 }
-async function start(sampleRate: number, consent: boolean, sourceLanguage: "ko" | "zh" | "auto" = "auto") {
-  if (sourceLanguage !== "ko" && sourceLanguage !== "zh" && sourceLanguage !== "auto") throw new Error("不支持的翻译方向。");
+async function start(sampleRate: number, consent: boolean, mode: TranslationMode = "bilingual") {
+  if (!["bilingual", "zh", "ko", "en", "ja"].includes(mode)) throw new Error("不支持的翻译目标语言。");
   if (consent !== true) throw new Error("请先确认对方同意收音及云端处理。");
   if (!Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 192000)
     throw new Error("不支持的音频采样率。");
-  if (!settings.sonioxKey)
-    throw new Error("请先在设置中填写 Soniox API 密钥。");
   stopSocket();
   const generation = connectionGeneration;
   if (
@@ -110,15 +332,19 @@ async function start(sampleRate: number, consent: boolean, sourceLanguage: "ko" 
       "麦克风权限未开启。请在系统设置 → 隐私与安全性 → 麦克风中允许听译。",
     );
   if (generation !== connectionGeneration) throw new Error("连接已取消。");
+  let sonioxKey = settings.sonioxKey;
+  if (!sonioxKey) {
+    trialLease = await requestTrialLease();
+    trialStartedAt = Date.now();
+    sonioxKey = trialLease.key;
+  }
   emit({ type: "status", state: "connecting" });
   const ws = new WebSocket("wss://stt-rt.soniox.com/transcribe-websocket", {
-    headers: { Authorization: `Bearer ${settings.sonioxKey}` },
+    headers: { Authorization: `Bearer ${sonioxKey}` },
     handshakeTimeout: 10_000,
   });
   socket = ws;
-  const tracker = new SonioxTranscript();
-  const bilingual = new BilingualTranscript();
-  const published = new Set<string>();
+  const turns = new SonioxTurns();
   const id = randomUUID();
   const timestamp = Date.now();
   return new Promise<void>((resolve, reject) => {
@@ -130,7 +356,7 @@ async function start(sampleRate: number, consent: boolean, sourceLanguage: "ko" 
         return;
       }
       ws.send(JSON.stringify({
-        ...sonioxConfig(sampleRate, sourceLanguage),
+        ...sonioxConfig(sampleRate, mode),
         context: sonioxContext(settings.role, settings.terms),
       }));
       opened = true;
@@ -148,6 +374,7 @@ async function start(sampleRate: number, consent: boolean, sourceLanguage: "ko" 
         if (ws.readyState === WebSocket.OPEN) ws.ping();
       }, 5000);
       emit({ type: "status", state: "listening" });
+      void warmLocalAnswer();
       resolve();
     });
     ws.on("pong", () => {
@@ -162,14 +389,12 @@ async function start(sampleRate: number, consent: boolean, sourceLanguage: "ko" 
         return;
       }
       if (!result.tokens?.length) return;
-      const streams = sourceLanguage === "auto" ? bilingual.accept(result)
-        : [{ ...tracker.accept(result), sourceLanguage }];
-      for (const text of streams) {
-        if (!text.original && !text.translation && !published.has(text.sourceLanguage)) continue;
-        published.add(text.sourceLanguage);
-        const streamId = `${id}-${text.sourceLanguage}`;
-        emit({ type: "segment", id: streamId, original: text.original, timestamp, confidence: 1, sourceLanguage: text.sourceLanguage });
-        emit({ type: "translation", id: streamId, text: text.translation, latency: 0 });
+      for (const turn of turns.accept(result)) {
+        const turnId = `${id}-${turn.id}`;
+        const time = turn.startMs === undefined ? Date.now() : timestamp + turn.startMs;
+        emit({ ...turn, type: "turn", id: turnId, timestamp: time,
+          targetLanguage: mode === "bilingual" ? (turn.sourceLanguage === "zh" ? "ko" : turn.sourceLanguage === "ko" ? "zh" : undefined) : mode,
+        });
       }
     });
     ws.on("unexpected-response", (_request, response) => {
@@ -194,13 +419,31 @@ async function start(sampleRate: number, consent: boolean, sourceLanguage: "ko" 
 }
 
 void app.whenReady().then(async () => {
+  await ensureEnvFile();
   try {
     if (safeStorage.isEncryptionAvailable())
-      settings = { sonioxKey: "", role: "", terms: "", ...JSON.parse(
+      settings = { sonioxKey: "", role: "", terms: "", aiProvider: "ollama",
+        aiBaseUrl: "http://127.0.0.1:11434/v1", aiModel: "qwen3.8:27b", aiApiKey: "", ...JSON.parse(
         safeStorage.decryptString(await readFile(settingsPath())),
       ) };
   } catch {
     /* First launch, or credentials unavailable: require settings again. */
+  }
+  const envKey = await sonioxKeyFromEnv();
+  if (envKey) settings.sonioxKey = envKey;
+  try {
+    const parsed = JSON.parse(await readFile(workSourcePath(), "utf8")) as { path?: string; usingModel?: boolean };
+    if (typeof parsed.path === "string" && parsed.path) setWorkSource(parsed.path, parsed.usingModel === true);
+  } catch {
+    /* Work source has not been selected. */
+  }
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      const parsed = JSON.parse(safeStorage.decryptString(await readFile(voiceprintPath()))) as Voiceprint;
+      if (parsed.version === 1 && parsed.embedding?.length === 512) voiceprint = parsed;
+    }
+  } catch {
+    /* Voiceprint has not been enrolled, or cannot be decrypted on this Mac. */
   }
   window = new BrowserWindow({
     width: 1240,
@@ -208,7 +451,13 @@ void app.whenReady().then(async () => {
     minWidth: 850,
     minHeight: 640,
     title: "听译 · Translate",
-    backgroundColor: "#f6f7f9",
+    backgroundColor: "#ecebe6",
+    ...(process.platform === "darwin"
+      ? {
+          titleBarStyle: "hiddenInset" as const,
+          trafficLightPosition: { x: 16, y: 18 },
+        }
+      : {}),
     webPreferences: {
       preload: path.join(here, "preload.cjs"),
       contextIsolation: true,
@@ -288,6 +537,96 @@ void app.whenReady().then(async () => {
     return true;
   });
   handle("settings:get", status);
+  handle("work-source:choose", async () => {
+    const result = await dialog.showOpenDialog(window, {
+      title: "选择工作记录文件夹",
+      defaultPath: workSource?.index.folder,
+      properties: ["openDirectory"],
+      message: "应用会用当前所选 AI 模型预读此文件夹。使用云端模型时，资料内容将发送至该服务。",
+    });
+    if (result.canceled || !result.filePaths[0]) return status();
+    const folder = await realpath(result.filePaths[0]);
+    await saveWorkSource(folder);
+    return status();
+  });
+  handle("work-source:disconnect", async () => {
+    await saveWorkSource();
+    return status();
+  });
+  handle("work-source:refresh", async () => {
+    const source = workSource;
+    if (!source) throw new Error("请先选择工作记录文件夹。");
+    if (source.usingModel) {
+      await refreshWorkIndex(source, true);
+    } else {
+      await saveWorkSource(source.index.folder, source);
+    }
+  });
+  handle("work-source:read", () => connectedIndex().latest());
+  handle("local-model:status", localModelStatus);
+  handle("local-model:analyze-work", () => analyzeWorkContext(connectedIndex().latest()));
+  handle("ai:ask-work", async (question: unknown, request?: unknown, history?: unknown) => {
+    if (typeof question !== "string" || !question.trim() || question.length > 2000)
+      throw new Error("请输入 1–2000 字的问题。");
+    ensureAIConfigured();
+    const context = connectedIndex().search(question.trim(), true, typeof history === "string" ? history.slice(-800) : "");
+    if (!context) throw new Error("资料索引中没有可用内容。");
+    return runAnswer(request, (update, signal) => askWorkQuestion(context, question.trim(), settings, update, signal,
+      typeof history === "string" ? history.slice(-5000) : ""));
+  });
+  handle("ai:ask-conversation", async (transcript: unknown, question?: unknown, translation?: unknown, requestId?: unknown, history?: unknown) => {
+    if (typeof transcript !== "string" || transcript.length > 30_000 || (!transcript.trim() && (typeof question !== "string" || !question.trim())))
+      throw new Error("当前还没有足够的对话内容。");
+    const latest = typeof question === "string" ? question.trim().slice(-2000) : transcript.trim().slice(-2000);
+    const related = [typeof translation === "string" ? translation.slice(-600) : "", typeof history === "string" ? history.slice(-800) : ""].join("\n");
+    ensureAIConfigured();
+    const context = workSource?.status.state === "error" ? undefined : workSource?.index.search(latest, false, related);
+    return runAnswer(requestId, (update, signal) => analyzeConversation(transcript.trim(), settings, context, latest, update, signal,
+      typeof history === "string" ? history.slice(-5000) : ""));
+  });
+  handle("ai:warm-answer", warmLocalAnswer);
+  handle("ai:cancel-answer", (request: unknown) => {
+    if (typeof request === "string") answerControllers.get(request)?.abort();
+  });
+  handle("ai:summarize-meeting", async (transcript: unknown, mode: unknown) => {
+    if (typeof transcript !== "string" || !transcript.trim() || (mode !== "live" && mode !== "final"))
+      throw new Error("请先生成会议字幕。");
+    ensureAIConfigured();
+    return summarizeMeeting(transcript.trim(), mode, settings);
+  });
+  handle("ai:list-models", async (input: AIModelQuery) => {
+    if (!input || !["ollama", "compatible", "anthropic"].includes(input.aiProvider) ||
+      typeof input.aiBaseUrl !== "string" || typeof input.aiApiKey !== "string")
+      throw new Error("模型服务配置无效。");
+    const query = { ...input, aiBaseUrl: input.aiBaseUrl.trim(), aiApiKey: input.aiApiKey.trim() || settings.aiApiKey };
+    if (query.aiProvider !== "ollama") {
+      if (!query.aiApiKey) throw new Error("请先填写 API Key。");
+      let url: URL;
+      try { url = new URL(query.aiBaseUrl); } catch { throw new Error("AI API 地址无效。"); }
+      if (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "localhost"].includes(url.hostname)))
+        throw new Error("云端 AI API 必须使用 HTTPS。");
+    }
+    return listAIModels(query);
+  });
+  handle("voiceprint:enroll", async (samples: unknown, sampleRate: unknown) => {
+    if (active || socket) throw new Error("请先暂停翻译再录入声纹。");
+    if (!safeStorage.isEncryptionAvailable()) throw new Error("系统安全存储不可用，无法保存声纹。");
+    if (!Array.isArray(samples) || samples.length !== 3 ||
+      samples.some((sample) => !(sample instanceof ArrayBuffer) || sample.byteLength < 64000 || sample.byteLength > 4 * 1024 * 1024) ||
+      !Number.isInteger(sampleRate) || (sampleRate as number) < 8000 || (sampleRate as number) > 192000)
+      throw new Error("声纹录音格式无效。");
+    const next = await createVoiceprint(samples, sampleRate as number,
+      path.join(app.getPath("userData"), "speaker-models"));
+    await writeFile(voiceprintPath(), safeStorage.encryptString(JSON.stringify(next)), { mode: 0o600 });
+    voiceprint = next;
+    return status();
+  });
+  handle("voiceprint:delete", async () => {
+    if (active || socket) throw new Error("请先暂停翻译再删除声纹。");
+    await rm(voiceprintPath(), { force: true });
+    voiceprint = undefined;
+    return status();
+  });
   handle("settings:save", async (input: Settings) => {
     if (active || socket) throw new Error("请先暂停收音再修改设置。");
     if (!safeStorage.isEncryptionAvailable())
@@ -296,20 +635,39 @@ void app.whenReady().then(async () => {
       !input ||
       typeof input.sonioxKey !== "string" ||
       typeof input.role !== "string" || typeof input.terms !== "string" ||
-      input.role.length > 1000 || input.terms.length > 3000
+      !["ollama", "compatible", "anthropic"].includes(input.aiProvider) ||
+      typeof input.aiBaseUrl !== "string" || typeof input.aiModel !== "string" || typeof input.aiApiKey !== "string" ||
+      input.role.length > 1000 || input.terms.length > 10000 || input.aiBaseUrl.length > 500 || input.aiModel.length > 100
     )
       throw new Error("设置格式无效。");
+    const baseUrl = input.aiBaseUrl.trim();
+    if (input.aiProvider === "compatible" || input.aiProvider === "anthropic") {
+      let url: URL;
+      try { url = new URL(baseUrl); } catch { throw new Error("AI API 地址无效。"); }
+      if (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "localhost"].includes(url.hostname)))
+        throw new Error("云端 AI API 必须使用 HTTPS。");
+    }
     const next = { sonioxKey: input.sonioxKey.trim() || settings.sonioxKey,
-      role: input.role.trim(), terms: input.terms.trim() };
+      role: input.role.trim(), terms: input.terms.trim(), aiProvider: input.aiProvider,
+      aiBaseUrl: baseUrl || settings.aiBaseUrl, aiModel: input.aiModel.trim() || settings.aiModel,
+      aiApiKey: input.aiApiKey.trim() || settings.aiApiKey };
     await writeFile(
       settingsPath(),
       safeStorage.encryptString(JSON.stringify(next)),
       { mode: 0o600 },
     );
+    const modelChanged = settings.aiProvider !== next.aiProvider || settings.aiModel !== next.aiModel ||
+      settings.aiBaseUrl !== next.aiBaseUrl || settings.aiApiKey !== next.aiApiKey;
     settings = next;
+    if (modelChanged && workSource?.usingModel) setWorkSource(workSource.index.folder, true);
     return status();
   });
   handle("session:start", start);
+  handle("settings:open-env", async () => {
+    await ensureEnvFile();
+    await shell.openPath(envPath());
+    return envPath();
+  });
   handle("session:pause", pause);
   handle("session:clear", () => {
     pause();
@@ -341,7 +699,7 @@ void app.whenReady().then(async () => {
     flushArchive();
   });
   app.on("window-all-closed", () => app.quit());
-  app.on("before-quit", () => { stopSocket(); flushArchive(); });
+  app.on("before-quit", () => { workSource?.controller.abort(); workSource?.watcher?.close(); clearTimeout(workSource?.timer); stopSocket(); flushArchive(); });
   if (app.isPackaged)
     await window.loadFile(path.join(here, "../dist/index.html"),
       process.argv.includes("--settings") ? { query: { settings: "1" } } : {});

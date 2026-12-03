@@ -17,10 +17,10 @@ const app = await electron.launch({
 });
 try {
   const page = await app.firstWindow();
-  await page.getByRole("heading", { name: "让语言，不再是距离。" }).waitFor();
+  await page.getByRole("heading", { name: "现场翻译" }).waitFor();
   assert.equal(new URL(page.url()).protocol, "file:");
   await page.getByRole("dialog").waitFor();
-  await page.getByLabel("岗位 / 交流背景（可选）").waitFor();
+  await page.getByLabel("自定义职业 / 专业名称").waitFor();
   const result = await page.evaluate(async () => {
     const config = await window.desktop.settings();
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -40,7 +40,8 @@ try {
     processor.disconnect();
     await context.close();
     return {
-      configured: typeof config.soniox === "boolean",
+      configured: config.soniox || config.trial,
+      trial: config.trial,
       frames,
       allEnded: stream
         .getTracks()
@@ -48,6 +49,7 @@ try {
     };
   });
   assert.equal(result.configured, true);
+  assert.equal(result.trial, true);
   assert.ok(result.frames > 0);
   assert.equal(result.allEnded, true);
   await page.screenshot({ path: "test-results/packaged.png" });
