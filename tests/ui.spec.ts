@@ -113,15 +113,15 @@ test("stream updates retain one row and clear discards the session", async ({
   await page.evaluate(() => {
     const emit = (window as any).testEmit;
     emit({ type: "turn", id: "one", original: "안녕하세요.", translation: "你好。",
-      timestamp: Date.now(), final: true, speaker: "1", speakerKey: "session:1" });
+      timestamp: Date.now(), final: true, speaker: "1" });
     emit({ type: "turn", id: "two", original: "谢谢。", translation: "감사합니다.",
-      timestamp: Date.now(), final: true, speaker: "2", speakerKey: "session:2" });
+      timestamp: Date.now(), final: true, speaker: "1" });
   });
   await expect(rows.nth(0)).toContainText("说话人 1 · 身份未确认");
-  await page.evaluate(() => (window as any).testEmit({ type: "speaker-match", speakerKey: "session:1" }));
+  await page.evaluate(() => (window as any).testEmit({ type: "speaker-match", turnId: "one" }));
   await expect(rows.nth(0).getByText("我", { exact: true })).toBeVisible();
   await expect(rows.nth(0)).toContainText("你好。");
-  await expect(rows.nth(1)).toContainText("说话人 2 · 身份未确认");
+  await expect(rows.nth(1)).toContainText("说话人 1 · 身份未确认");
   await page.getByRole("button", { name: "清除字幕", exact: true }).click();
   await page
     .getByRole("dialog")

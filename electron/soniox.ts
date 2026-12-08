@@ -36,7 +36,7 @@ export class SonioxTurns {
       languages: new Set(), pendingTranslation: false };
   }
 
-  accept(response: SonioxResponse): SpeechTurn[] {
+  accept(response: SonioxResponse): (SpeechTurn & { justFinalized: boolean })[] {
     const changed = new Set<PendingTurn>();
     const spokenChanged = new Set<PendingTurn>();
     const translatedChanged = new Set<PendingTurn>();
@@ -125,7 +125,7 @@ export class SonioxTurns {
       row.sourceLanguage = row.languages.size === 1 ? row.languages.values().next().value : undefined;
       const { id, original, translation, final, sourceLanguage, startMs, speaker, speakerStartMs, speakerEndMs } = row;
       return { id, original, translation, final, sourceLanguage, startMs, speaker: row.mixed ? undefined : speaker,
-        speakerStartMs, speakerEndMs };
+        speakerStartMs, speakerEndMs, justFinalized: final && spokenChanged.has(row) };
     });
   }
 }

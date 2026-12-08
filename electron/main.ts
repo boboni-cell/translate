@@ -17,7 +17,7 @@ import WebSocket from "ws";
 import { serviceError } from "./translation.js";
 import { sonioxConfig, sonioxContext, SonioxTurns, type SonioxResponse } from "./soniox.js";
 import type { AIModelQuery, Settings, SettingsStatus, SessionEvent, TranslationMode, WorkIndexStatus, WorkAnswer } from "./types.js";
-import { cosine, createVoiceprint, prepareSpeakerModel, SpeakerAudio, type Voiceprint } from "./speaker.js";
+import { createVoiceprint, matchesVoiceprint, prepareSpeakerModel, SpeakerAudio, type Voiceprint } from "./speaker.js";
 import { WorkIndex } from "./work-context.js";
 import { analyzeWorkContext, localModelStatus } from "./ollama.js";
 import { analyzeConversation, askWorkQuestion, listAIModels, summarizeMeeting, readWorkWithAI, readWorkAudio, warmAnswerModel } from "./ai.js";
@@ -353,34 +353,29 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
   const enrolled = voiceprint;
   const audio = enrolled ? new SpeakerAudio(sampleRate) : undefined;
   speakerAudio = audio;
-  const pendingSpeakers = new Set<string>();
-  const matchedSpeakers = new Set<string>();
-  let checkingSpeakers = false;
+  const pendingTurns = new Map<string, { startMs: number; endMs: number }>();
+  let checkingTurns = false;
   let speakerModelFailed = false;
-  const speakerKey = (speaker: string) => `${id}:${speaker}`;
-  async function identifySpeakers() {
-    if (!enrolled || !audio || checkingSpeakers || speakerModelFailed) return;
-    checkingSpeakers = true;
+  async function identifyTurns() {
+    if (!enrolled || !audio || checkingTurns || speakerModelFailed) return;
+    checkingTurns = true;
     try {
-      for (const speaker of pendingSpeakers) {
-        pendingSpeakers.delete(speaker);
+      for (const [turnId, { startMs, endMs }] of pendingTurns) {
+        pendingTurns.delete(turnId);
         if (socket !== ws) break;
-        if (matchedSpeakers.has(speaker)) continue;
-        const samples = audio.sample(speaker);
+        const samples = audio.sample(startMs, endMs);
         if (!samples) continue;
         const embed = await prepareSpeakerModel(speakerModelPath());
         if (socket !== ws) break;
-        const similarity = cosine(enrolled.embedding, await embed(samples));
-        if (socket === ws && similarity >= 0.72) {
-          matchedSpeakers.add(speaker);
-          emit({ type: "speaker-match", speakerKey: speakerKey(speaker) });
-        }
+        const matched = await matchesVoiceprint(samples, enrolled.embedding, embed);
+        if (socket === ws && matched) emit({ type: "speaker-match", turnId });
       }
     } catch {
       speakerModelFailed = true;
+      pendingTurns.clear();
       if (socket === ws) emit({ type: "speaker-error" });
     } finally {
-      checkingSpeakers = false;
+      checkingTurns = false;
     }
   }
   return new Promise<void>((resolve, reject) => {
@@ -429,16 +424,14 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
         const turnId = `${id}-${turn.id}`;
         const time = turn.startMs === undefined ? Date.now() : timestamp + turn.startMs;
         emit({ ...turn, type: "turn", id: turnId, timestamp: time,
-          speakerKey: turn.speaker ? speakerKey(turn.speaker) : undefined,
           targetLanguage: mode === "bilingual" ? (turn.sourceLanguage === "zh" ? "ko" : turn.sourceLanguage === "ko" ? "zh" : undefined) : mode,
         });
-        if (audio && turn.speaker && turn.speakerStartMs !== undefined && turn.speakerEndMs !== undefined &&
-          !matchedSpeakers.has(turn.speaker) && !speakerModelFailed) {
-          audio.remember(turn.speaker, { id: turn.id, startMs: turn.speakerStartMs, endMs: turn.speakerEndMs });
-          pendingSpeakers.add(turn.speaker);
+        if (audio && turn.justFinalized && turn.speaker && turn.speakerStartMs !== undefined &&
+          turn.speakerEndMs !== undefined && !speakerModelFailed) {
+          pendingTurns.set(turnId, { startMs: turn.speakerStartMs, endMs: turn.speakerEndMs });
         }
       }
-      if (pendingSpeakers.size) void identifySpeakers();
+      if (pendingTurns.size) void identifyTurns();
     });
     ws.on("unexpected-response", (_request, response) => {
       const message = serviceError(response.statusCode ?? 500, "Soniox");

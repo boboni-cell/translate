@@ -59,7 +59,6 @@ type Segment = {
   latency?: number;
   targetLanguage?: string;
   speaker?: string;
-  speakerKey?: string;
 };
 type State = "idle" | "connecting" | "listening" | "paused" | "error";
 const aiProviders = [
@@ -188,7 +187,7 @@ function App() {
   const seenTurn = useRef("");
   const queuedQuestion = useRef<MeetingTurn | undefined>(undefined);
   const [segments, setSegments] = useState<Segment[]>([]);
-  const [matchedSpeakers, setMatchedSpeakers] = useState<Set<string>>(() => new Set());
+  const [matchedTurns, setMatchedTurns] = useState<Set<string>>(() => new Set());
   const [speakerError, setSpeakerError] = useState(false);
   const [interim, setInterim] = useState("");
   const [error, setError] = useState("");
@@ -276,7 +275,7 @@ function App() {
           ...previous, workSource: event.folder || undefined, workIndex: event.index, workIndexRevision: event.revision,
         } : previous);
       } else if (event.type === "speaker-match") {
-        setMatchedSpeakers((previous) => new Set(previous).add(event.speakerKey));
+        setMatchedTurns((previous) => new Set(previous).add(event.turnId));
       } else if (event.type === "speaker-error") {
         setSpeakerError(true);
       } else if (event.type === "turn") {
@@ -493,7 +492,7 @@ function App() {
     await api?.clear();
     setSegments([]);
     setTurns([]);
-    setMatchedSpeakers(new Set());
+    setMatchedTurns(new Set());
     setSpeakerError(false);
     seenTurn.current = "";
     setSeconds(0);
@@ -758,7 +757,7 @@ function App() {
                             {segment.sourceLanguage === "zh" ? "中文原文" : segment.sourceLanguage === "ko" ? "韩语原文" : "原文"}
                           </span>
                           {segment.speaker && <span className="lang-tag">
-                            {segment.speakerKey && matchedSpeakers.has(segment.speakerKey)
+                            {matchedTurns.has(segment.id)
                               ? "我" : `说话人 ${segment.speaker} · 身份未确认`}
                           </span>}
                           <time>
@@ -1051,7 +1050,7 @@ function App() {
               <li><strong>工作资料：</strong>「工作文件」用当前 AI 模型预读所选资料。看到「索引可用」即可结合已读取的信息回答。</li>
               <li><strong>会议总结：</strong>会中可随时点「总结到目前为止」，暂停后可点「生成会后纪要」。</li>
               <li><strong>隐私：</strong>本地模型不上传工作资料；云端模型会接收本次回答所需的文字和图像。API Key 使用系统安全存储加密。</li>
-              <li><strong>声纹：</strong>录入后，字幕会在本机比对到足够语音时标记「我」。其余说话人按编号显示，身份未确认。</li>
+              <li><strong>声纹：</strong>本机逐段比对已结束的发言。只有语音足够且各段都高度匹配时才标记「我」，其他发言显示说话人编号和「身份未确认」。</li>
             </ol>
             <p className="modal-note">
               暂停会停止收音和新请求；断网期间的语音不会补录。字幕自动保存到本地「文稿/听译记录」。字幕按发言时间排列，译文到达时补到对应发言下方。

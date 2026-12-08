@@ -78,13 +78,25 @@ export async function createVoiceprint(samples: ArrayBuffer[], sampleRate: numbe
   return { version: 1, model: modelName, embedding: average, consistency, createdAt: Date.now() };
 }
 
-type SpeechRange = { id: number; startMs: number; endMs: number };
+export async function matchesVoiceprint(
+  samples: Float32Array,
+  reference: number[],
+  embed: (audio: Float32Array) => Promise<number[]>,
+) {
+  if (samples.length < 16000 * 4) return false;
+  const count = Math.max(2, Math.ceil(samples.length / (16000 * 4)));
+  for (let index = 0; index < count; index++) {
+    const start = Math.floor(samples.length * index / count);
+    const end = Math.floor(samples.length * (index + 1) / count);
+    const similarity = cosine(reference, await embed(samples.subarray(start, end)));
+    if (!Number.isFinite(similarity) || similarity < 0.86) return false;
+  }
+  return true;
+}
 
 export class SpeakerAudio {
   private pcm: Int16Array;
   private written = 0;
-  private ranges = new Map<string, SpeechRange[]>();
-  private lastSampleEnd = new Map<string, number>();
 
   constructor(private sampleRate: number) {
     this.pcm = new Int16Array(sampleRate * 30);
@@ -99,41 +111,16 @@ export class SpeakerAudio {
     this.written += samples.length;
   }
 
-  remember(speaker: string, range: SpeechRange) {
-    const previous = this.ranges.get(speaker) ?? [];
-    this.ranges.set(speaker, [...previous.filter((item) => item.id !== range.id), range]
-      .sort((a, b) => b.endMs - a.endMs).slice(0, 8));
-  }
-
-  sample(speaker: string) {
+  sample(startMs: number, endMs: number) {
+    const start = Math.ceil(startMs * this.sampleRate / 1000);
+    const end = Math.floor(endMs * this.sampleRate / 1000);
     const earliest = Math.max(0, this.written - this.pcm.length);
-    const ranges = this.ranges.get(speaker);
-    if (!ranges?.length) return;
-    const lastEnd = this.lastSampleEnd.get(speaker) ?? 0;
-    const spans: { start: number; end: number }[] = [];
-    let length = 0;
-    let boundary = this.written;
-    for (const range of ranges) {
-      const end = Math.min(boundary, Math.floor(range.endMs * this.sampleRate / 1000));
-      const start = Math.max(earliest, Math.ceil(range.startMs * this.sampleRate / 1000),
-        Math.floor(lastEnd * this.sampleRate / 1000), end - (this.sampleRate * 4 - length));
-      if (end <= start) continue;
-      spans.unshift({ start, end });
-      length += end - start;
-      boundary = start;
-      if (length >= this.sampleRate * 4) break;
-    }
-    if (length < this.sampleRate * 3) return;
-    const result = new Int16Array(length);
-    let offset = 0;
-    for (const { start, end } of spans) {
-      const position = start % this.pcm.length;
-      const first = Math.min(end - start, this.pcm.length - position);
-      result.set(this.pcm.subarray(position, position + first), offset);
-      result.set(this.pcm.subarray(0, end - start - first), offset + first);
-      offset += end - start;
-    }
-    this.lastSampleEnd.set(speaker, spans.at(-1)!.end * 1000 / this.sampleRate);
+    if (start < earliest || end > this.written || end - start < this.sampleRate * 4) return;
+    const result = new Int16Array(end - start);
+    const position = start % this.pcm.length;
+    const first = Math.min(result.length, this.pcm.length - position);
+    result.set(this.pcm.subarray(position, position + first));
+    result.set(this.pcm.subarray(0, result.length - first), first);
     return downsamplePcm16(result.buffer, this.sampleRate);
   }
 }
