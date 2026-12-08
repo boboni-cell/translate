@@ -103,6 +103,7 @@ test("a weak or mismatching part keeps the finished turn unconfirmed", async () 
   const mixed = (samples: Float32Array) => Promise.resolve(samples[0] === 0 ? [1, 0] : [0, 1]);
   assert.equal(await matchesVoiceprint(turn, reference, mixed), false);
   assert.equal(await matchesVoiceprint(turn, reference, async () => [0.8, 0.6]), false);
+  assert.equal(await matchesVoiceprint(turn, reference, async () => [0.887, Math.sqrt(1 - 0.887 ** 2)]), false);
   assert.equal(await matchesVoiceprint(turn, reference, async () => [1, 0]), true);
   assert.equal(await matchesVoiceprint(turn.subarray(0, 63999), reference, async () => [1, 0]), false);
 });
@@ -165,6 +166,22 @@ test("optional context maps role and comma/newline separated terminology to Soni
     general: [{ key: "topic", value: "AI 产品经理" }],
     terms: ["RAG", "Figma", "프로덕트 매니저"],
   });
+});
+
+test("bilingual glossary pairs guide translation while preserving ordinary recognition terms", async () => {
+  const { sonioxContext } = await import("../electron/soniox.js");
+  const glossary = "普通词条，리퍼럴 코드 → 推荐码\n推荐码 → 리퍼럴 코드\n토스 → Toss";
+  const context = sonioxContext("", glossary);
+  assert.deepEqual(context.terms, ["普通词条", "리퍼럴 코드", "推荐码", "토스", "Toss"]);
+  assert.deepEqual(context.translation_terms, [
+    { source: "리퍼럴 코드", target: "推荐码" },
+    { source: "推荐码", target: "리퍼럴 코드" },
+    { source: "토스", target: "Toss" },
+  ]);
+  assert.deepEqual(sonioxContext("", glossary, "ko").translation_terms, [
+    { source: "推荐码", target: "리퍼럴 코드" },
+  ]);
+  assert.equal(sonioxContext("", glossary, "en").translation_terms, undefined);
 });
 
 test("translation direction changes both recognition hints and translation target", async () => {

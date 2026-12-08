@@ -1459,7 +1459,7 @@ function SettingsDialog({
           <textarea id="terms" rows={6} maxLength={10000} value={terms}
             placeholder="每行一个，或用逗号分隔，例如 RAG、Figma、프로덕트 매니저"
             onChange={(e) => setTerms(e.target.value)} disabled={busy} />
-          <p className="modal-note">预设词库保存在应用本地，可继续增删术语。开始翻译时，职业背景和术语会发送至 Soniox。</p>
+          <p className="modal-note">每行可填一个术语，或用「原词 → 译法」指定中韩译名。开始翻译时，职业背景和术语会发送至 Soniox。</p>
           </>}
           <label className="field-label" htmlFor="ai-provider">模型厂商</label>
           <select id="ai-provider" value={aiVendor} onChange={(event) => {

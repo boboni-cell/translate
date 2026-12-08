@@ -3,10 +3,24 @@ export interface SonioxResponse {
   tokens?: { text: string; is_final: boolean; translation_status?: string; language?: string; source_language?: string;
     speaker?: string; start_ms?: number; end_ms?: number }[];
 }
-export function sonioxContext(role: string, terms: string) {
+export function sonioxContext(role: string, terms: string, mode: "bilingual" | "zh" | "ko" | "en" | "ja" = "bilingual") {
+  const spellings = new Set<string>();
+  const translations = new Map<string, string>();
+  for (const entry of terms.split(/[\n,，]/)) {
+    const parts = entry.trim().split("→").map((part) => part.trim());
+    const [source, target] = parts;
+    if (parts.length === 2 && source && target) {
+      spellings.add(source);
+      spellings.add(target);
+      const hasKorean = /\p{Script=Hangul}/u.test(target);
+      if (mode === "bilingual" || (mode === "zh" && !hasKorean) || (mode === "ko" && hasKorean))
+        translations.set(source, target);
+    } else if (entry.trim()) spellings.add(entry.trim());
+  }
   return {
     ...(role.trim() ? { general: [{ key: "topic", value: role.trim() }] } : {}),
-    ...(terms.trim() ? { terms: terms.split(/[\n,，]/).map((term) => term.trim()).filter(Boolean) } : {}),
+    ...(spellings.size ? { terms: [...spellings] } : {}),
+    ...(translations.size ? { translation_terms: [...translations].map(([source, target]) => ({ source, target })) } : {}),
   };
 }
 

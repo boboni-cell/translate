@@ -89,7 +89,8 @@ export async function matchesVoiceprint(
     const start = Math.floor(samples.length * index / count);
     const end = Math.floor(samples.length * (index + 1) / count);
     const similarity = cosine(reference, await embed(samples.subarray(start, end)));
-    if (!Number.isFinite(similarity) || similarity < 0.86) return false;
+    // Prefer an unconfirmed caption when two voices are close in meeting audio.
+    if (!Number.isFinite(similarity) || similarity < 0.90) return false;
   }
   return true;
 }

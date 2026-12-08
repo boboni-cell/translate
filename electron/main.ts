@@ -388,7 +388,7 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
       }
       ws.send(JSON.stringify({
         ...sonioxConfig(sampleRate, mode),
-        context: sonioxContext(settings.role, settings.terms),
+        context: sonioxContext(settings.role, settings.terms, mode),
       }));
       opened = true;
       active = true;
