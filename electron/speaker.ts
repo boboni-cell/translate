@@ -58,10 +58,13 @@ export function prepareSpeakerModel(cacheDir: string) {
 }
 
 export async function createVoiceprint(samples: ArrayBuffer[], sampleRate: number, cacheDir: string): Promise<Voiceprint> {
+  return createVoiceprintFromClips(samples.map((sample) => downsamplePcm16(sample, sampleRate)), cacheDir, 0.72);
+}
+
+export async function createVoiceprintFromClips(samples: Float32Array[], cacheDir: string, minimum = 0.86): Promise<Voiceprint> {
   const embed = await prepareSpeakerModel(cacheDir);
   const embeddings: number[][] = [];
-  for (const sample of samples) {
-    const audio = downsamplePcm16(sample, sampleRate);
+  for (const audio of samples) {
     if (audio.length < 16000 * 4) throw new Error("每段声纹至少需要 4 秒清晰语音。");
     embeddings.push(await embed(audio));
   }
@@ -71,28 +74,31 @@ export async function createVoiceprint(samples: ArrayBuffer[], sampleRate: numbe
     cosine(embeddings[1], embeddings[2]),
   ];
   const consistency = Math.min(...similarities);
-  if (!Number.isFinite(consistency) || consistency < 0.72)
-    throw new Error("三段录音差异较大，请在安静环境中使用同一个麦克风重新录入。");
+  if (!Number.isFinite(consistency) || consistency < minimum)
+    throw new Error("这三段语音差异较大，无法确认来自同一个人。");
   const average = normalize(embeddings[0].map((_, index) =>
     embeddings.reduce((sum, embedding) => sum + embedding[index], 0) / embeddings.length));
   return { version: 1, model: modelName, embedding: average, consistency, createdAt: Date.now() };
 }
 
-export async function matchesVoiceprint(
-  samples: Float32Array,
-  reference: number[],
+export async function identifyVoice(
+  samples: Float32Array, references: { name: string; embedding: number[] }[],
   embed: (audio: Float32Array) => Promise<number[]>,
 ) {
-  if (samples.length < 16000 * 4) return false;
+  if (samples.length < 16000 * 4 || !references.length) return;
   const count = Math.max(2, Math.ceil(samples.length / (16000 * 4)));
+  let name: string | undefined;
   for (let index = 0; index < count; index++) {
     const start = Math.floor(samples.length * index / count);
     const end = Math.floor(samples.length * (index + 1) / count);
-    const similarity = cosine(reference, await embed(samples.subarray(start, end)));
-    // Prefer an unconfirmed caption when two voices are close in meeting audio.
-    if (!Number.isFinite(similarity) || similarity < 0.90) return false;
+    const embedding = await embed(samples.subarray(start, end));
+    const scores = references.map((reference) => ({ name: reference.name, score: cosine(reference.embedding, embedding) }))
+      .filter(({ score }) => Number.isFinite(score)).sort((a, b) => b.score - a.score);
+    const [best, next] = scores;
+    if (!best || best.score < 0.90 || (next && best.score - next.score < 0.04) || (name && name !== best.name)) return;
+    name = best.name;
   }
-  return true;
+  return name;
 }
 
 export class SpeakerAudio {

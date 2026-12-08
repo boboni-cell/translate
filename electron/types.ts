@@ -20,6 +20,11 @@ export type MeetingSummaryMode = "live" | "final";
 export type MeetingSummary = { sections: { title: string; items: string[] }[] };
 export interface WorkAnswer { answer: string; source: string; model: string; ko?: string; zh?: string; citation?: string; }
 export interface AIModelQuery { aiProvider: AIProvider; aiBaseUrl: string; aiApiKey: string; }
+export interface GlossarySuggestion { source: string; target: string; evidence: string; offset: number; }
+export interface RecordingReview {
+  speakers: { number: string; excerpt: string; sampleCount: number; name?: string }[];
+  glossary: { state: "pending" | "ready" | "error"; suggestions: GlossarySuggestion[]; message?: string };
+}
 export interface SettingsStatus {
   soniox: boolean; trial?: boolean; secureStorage: boolean; role: string; terms: string; voiceprint: boolean; workSource?: string; workIndex?: WorkIndexStatus; workIndexRevision?: number;
   aiProvider: AIProvider; aiBaseUrl: string; aiModel: string; aiApiKey: boolean;
@@ -32,8 +37,9 @@ export type SessionEvent =
     }
   | { type: "interim"; text: string }
   | { type: "turn"; id: string; original: string; timestamp: number; final: boolean; translation?: string; sourceLanguage?: string; targetLanguage?: string; speaker?: string }
-  | { type: "speaker-match"; turnId: string }
+  | { type: "speaker-match"; turnId: string; name: string }
   | { type: "speaker-error" }
+  | { type: "recording-review"; sessionId: string; review: RecordingReview }
   | { type: "answer-progress"; requestId: string; answer: WorkAnswer }
   | { type: "work-index"; folder: string; revision: number; index?: WorkIndexStatus }
   | {
@@ -50,9 +56,16 @@ export interface DesktopAPI {
   settings: () => Promise<SettingsStatus>;
   saveSettings: (settings: Settings) => Promise<SettingsStatus>;
   openEnvFile: () => Promise<string>;
-  start: (sampleRate: number, consent: boolean, mode?: TranslationMode) => Promise<void>;
+  start: (sampleRate: number, consent: boolean, mode?: TranslationMode, recording?: boolean) => Promise<string>;
   openRecords: () => Promise<string>;
-  archiveRecording: (data: ArrayBuffer) => Promise<string>;
+  archiveRecording: (data: ArrayBuffer, sessionId?: string) => Promise<string>;
+  recordingHistory: () => Promise<{ sessionId: string; timestamp: number; review: RecordingReview }[]>;
+  speakerSample: (sessionId: string, number: string, index: number) => Promise<ArrayBuffer>;
+  confirmSpeaker: (sessionId: string, number: string, name: string) => Promise<void>;
+  savedSpeakers: () => Promise<string[]>;
+  deleteSpeaker: (name: string) => Promise<void>;
+  retryGlossary: (sessionId: string) => Promise<void>;
+  applyGlossary: (sessionId: string, indexes: number[]) => Promise<SettingsStatus>;
   saveRecording: (data: ArrayBuffer) => Promise<boolean>;
   enrollVoiceprint: (samples: ArrayBuffer[], sampleRate: number) => Promise<SettingsStatus>;
   deleteVoiceprint: () => Promise<SettingsStatus>;

@@ -26,7 +26,7 @@ export function sonioxContext(role: string, terms: string, mode: "bilingual" | "
 
 export function sonioxConfig(sampleRate: number, mode: "bilingual" | "zh" | "ko" | "en" | "ja") {
   return {
-    model: "stt-rt-v5", audio_format: "s16le", sample_rate: sampleRate,
+    model: "stt-rt-v6", audio_format: "s16le", sample_rate: sampleRate,
     num_channels: 1, ...(mode === "bilingual" ? { language_hints: ["ko", "zh"] } : {}),
     enable_language_identification: true, enable_endpoint_detection: true, enable_speaker_diarization: true,
     translation: mode === "bilingual"

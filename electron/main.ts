@@ -8,7 +8,7 @@ import {
   session,
   shell,
 } from "electron";
-import { chmod, copyFile, mkdir, readFile, writeFile, rm, realpath, rename } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readFile, readdir, writeFile, rm, realpath, rename } from "node:fs/promises";
 import { existsSync, mkdirSync, writeFileSync, renameSync, watch, type FSWatcher } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -17,11 +17,13 @@ import WebSocket from "ws";
 import { serviceError } from "./translation.js";
 import { sonioxConfig, sonioxContext, SonioxTurns, type SonioxResponse } from "./soniox.js";
 import type { AIModelQuery, Settings, SettingsStatus, SessionEvent, TranslationMode, WorkIndexStatus, WorkAnswer } from "./types.js";
-import { createVoiceprint, matchesVoiceprint, prepareSpeakerModel, SpeakerAudio, type Voiceprint } from "./speaker.js";
+import { createVoiceprint, createVoiceprintFromClips, identifyVoice, prepareSpeakerModel, SpeakerAudio, type Voiceprint } from "./speaker.js";
 import { WorkIndex } from "./work-context.js";
-import { analyzeWorkContext, localModelStatus } from "./ollama.js";
-import { analyzeConversation, askWorkQuestion, listAIModels, summarizeMeeting, readWorkWithAI, readWorkAudio, warmAnswerModel } from "./ai.js";
+import { analyzeWorkContext, LOCAL_MODEL, localModelStatus } from "./ollama.js";
+import { analyzeConversation, askWorkQuestion, listAIModels, summarizeMeeting, readWorkWithAI, readWorkAudio, warmAnswerModel, suggestRecordingGlossary } from "./ai.js";
 import { endTrialLease, requestTrialLease, type TrialLease } from "./trial.js";
+import { mergeRecordingGlossary, RecordedMeeting, speakerSampleWav } from "./recording-review.js";
+import { readRecordingPcm, transcribeRecording } from "./work-files.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let window: BrowserWindow;
@@ -44,6 +46,9 @@ let lastPong = 0;
 let active = false;
 let connectionGeneration = 0;
 let voiceprint: Voiceprint | undefined;
+let participantVoiceprints: { name: string; profile: Voiceprint }[] = [];
+const recordingReviews = new Map<string, RecordedMeeting>();
+let glossaryQueue = Promise.resolve();
 let speakerAudio: SpeakerAudio | undefined;
 let workSource: {
   index: WorkIndex;
@@ -80,9 +85,15 @@ function flushArchive() {
 }
 const emit = (event: SessionEvent) => {
   if (event.type === "turn") {
-    archivedSegments.set(event.id, { id: event.id, original: event.original, timestamp: event.timestamp,
-      sourceLanguage: event.sourceLanguage, translation: event.translation });
+    archivedSegments.set(event.id, { ...archivedSegments.get(event.id), id: event.id, original: event.original, timestamp: event.timestamp,
+      sourceLanguage: event.sourceLanguage, translation: event.translation, speaker: event.speaker });
     if (!archiveTimer) archiveTimer = setTimeout(flushArchive, 1000);
+  } else if (event.type === "speaker-match") {
+    const row = archivedSegments.get(event.turnId);
+    if (row) {
+      row.speakerName = event.name;
+      if (!archiveTimer) archiveTimer = setTimeout(flushArchive, 1000);
+    }
   } else if (event.type === "segment" || event.type === "translation") {
     const previous = archivedSegments.get(event.id) ?? {};
     archivedSegments.set(event.id, { ...previous, ...(event.type === "segment"
@@ -90,13 +101,96 @@ const emit = (event: SessionEvent) => {
       : { translation: event.text }) });
     if (!archiveTimer) archiveTimer = setTimeout(flushArchive, 1000);
   }
-  if (!window.isDestroyed()) window.webContents.send("session:event", event);
+  if (window && !window.isDestroyed()) window.webContents.send("session:event", event);
 };
 const settingsPath = () =>
   path.join(app.getPath("userData"), "credentials.enc");
 const envPath = () => path.join(app.getPath("userData"), ".env");
 const voiceprintPath = () => path.join(app.getPath("userData"), "voiceprint.enc");
+const participantVoiceprintPath = () => path.join(app.getPath("userData"), "speaker-contacts.enc");
 const speakerModelPath = () => path.join(app.getPath("userData"), "speaker-models");
+function saveParticipants(next: typeof participantVoiceprints) {
+  if (!safeStorage.isEncryptionAvailable()) throw new Error("系统安全存储不可用。");
+  const file = participantVoiceprintPath();
+  writeFileSync(file + ".tmp", safeStorage.encryptString(JSON.stringify(next)), { mode: 0o600 });
+  renameSync(file + ".tmp", file);
+  participantVoiceprints = next;
+}
+
+function savedRecording(sessionId: unknown) {
+  const review = typeof sessionId === "string" ? recordingReviews.get(sessionId) : undefined;
+  if (!review?.path) throw new Error("这段录音的复盘资料已不可用。");
+  return review;
+}
+
+function publishReview(sessionId: string, review: RecordedMeeting) {
+  if (recordingReviews.get(sessionId) !== review || !review.path) return;
+  const file = review.path + ".review.json";
+  writeFileSync(file + ".tmp", JSON.stringify(review.metadata(sessionId)), { mode: 0o600 });
+  renameSync(file + ".tmp", file);
+  emit({ type: "recording-review", sessionId, review: review.snapshot() });
+}
+
+function reviewGlossary(sessionId: string, review: RecordedMeeting) {
+  if (review.controller || !review.path) return;
+  const controller = new AbortController();
+  review.controller = controller;
+  review.glossary = { state: "pending", suggestions: [] };
+  publishReview(sessionId, review);
+  const file = review.path;
+  glossaryQueue = glossaryQueue.then(() => processGlossary(sessionId, review, file, controller)).catch(() => {});
+}
+
+async function processGlossary(sessionId: string, review: RecordedMeeting, file: string, controller: AbortController) {
+  const local = { ...settings, aiProvider: "ollama" as const, aiModel: settings.aiProvider === "ollama" ? settings.aiModel : LOCAL_MODEL };
+  try {
+    const candidates = new Map<string, typeof review.glossary.suggestions[number]>();
+    const disputed = new Set<string>();
+    for await (const part of transcribeRecording(file, path.join(app.getPath("userData"), "work-speech-model"), controller.signal)) {
+      const live = [...review.captions.values()].filter((turn) => {
+        const time = turn.startMs ?? 0;
+        return time >= part.offset * 1000 && time < (part.offset + 120) * 1000;
+      }).map((turn) => `${turn.original}\n${turn.translation}`).join("\n");
+      if (!part.text.trim() || !live.trim()) continue;
+      for (const item of await suggestRecordingGlossary(live, part.text, part.offset, local, controller.signal)) {
+        const key = item.source.toLowerCase();
+        const previous = candidates.get(key);
+        if (previous && previous.target !== item.target) disputed.add(key);
+        else if (!previous) candidates.set(key, item);
+      }
+    }
+    const existing = new Map(sonioxContext("", settings.terms).translation_terms?.map(({ source, target }) =>
+      [source.toLowerCase(), target]));
+    review.glossary = { state: "ready", suggestions: [...candidates.values()].filter((item) =>
+      !disputed.has(item.source.toLowerCase()) && existing.get(item.source.toLowerCase()) !== item.target) };
+  } catch {
+    if (!controller.signal.aborted)
+      review.glossary = { state: "error", suggestions: [], message: "本地复盘失败。检查 FFmpeg 和本机 Ollama 模型后重试。" };
+  } finally {
+    review.controller = undefined;
+    publishReview(sessionId, review);
+  }
+}
+
+async function restoreRecordingReviews() {
+  const names = await readdir(recordsPath()).catch(() => []);
+  for (const name of names) {
+    if (!/^录音-\d+-[0-9a-f-]+\.webm\.review\.json$/.test(name)) continue;
+    const metadata = path.join(recordsPath(), name);
+    const file = metadata.slice(0, -".review.json".length);
+    if (!existsSync(file)) continue;
+    try {
+      const { sessionId, review } = RecordedMeeting.restore(await readFile(metadata, "utf8"), file);
+      recordingReviews.set(sessionId, review);
+      if (review.glossary.state === "pending") reviewGlossary(sessionId, review);
+    } catch { /* An unreadable review does not hide the audio file itself. */ }
+  }
+}
+
+async function reviewSample(review: RecordedMeeting, offset: number) {
+  const pcm = await readRecordingPcm(review.path!, offset / 1000, 4);
+  return new Float32Array(new Uint8Array(pcm).buffer);
+}
 const workSourcePath = () => path.join(app.getPath("userData"), "work-source.json");
 async function ensureEnvFile() {
   if (existsSync(envPath())) return;
@@ -320,7 +414,7 @@ function fail(message: string) {
   emit({ type: "interim", text: "" });
   emit({ type: "status", state: "error", message });
 }
-async function start(sampleRate: number, consent: boolean, mode: TranslationMode = "bilingual") {
+async function start(sampleRate: number, consent: boolean, mode: TranslationMode = "bilingual", recording = false) {
   if (!["bilingual", "zh", "ko", "en", "ja"].includes(mode)) throw new Error("不支持的翻译目标语言。");
   if (consent !== true) throw new Error("请先确认对方同意收音及云端处理。");
   if (!Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 192000)
@@ -350,14 +444,21 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
   const turns = new SonioxTurns();
   const id = randomUUID();
   const timestamp = Date.now();
-  const enrolled = voiceprint;
-  const audio = enrolled ? new SpeakerAudio(sampleRate) : undefined;
+  const review = recording === true ? new RecordedMeeting() : undefined;
+  if (review) {
+    const unfinished = [...recordingReviews].filter(([, item]) => !item.path);
+    for (const [key] of unfinished.slice(0, -2)) recordingReviews.delete(key);
+    recordingReviews.set(id, review);
+  }
+  const participants = participantVoiceprints.map(({ name, profile }) => ({ name, embedding: profile.embedding }));
+  if (voiceprint) participants.unshift({ name: "我", embedding: voiceprint.embedding });
+  const audio = participants.length ? new SpeakerAudio(sampleRate) : undefined;
   speakerAudio = audio;
   const pendingTurns = new Map<string, { startMs: number; endMs: number }>();
   let checkingTurns = false;
   let speakerModelFailed = false;
   async function identifyTurns() {
-    if (!enrolled || !audio || checkingTurns || speakerModelFailed) return;
+    if (!participants.length || !audio || checkingTurns || speakerModelFailed) return;
     checkingTurns = true;
     try {
       for (const [turnId, { startMs, endMs }] of pendingTurns) {
@@ -367,8 +468,8 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
         if (!samples) continue;
         const embed = await prepareSpeakerModel(speakerModelPath());
         if (socket !== ws) break;
-        const matched = await matchesVoiceprint(samples, enrolled.embedding, embed);
-        if (socket === ws && matched) emit({ type: "speaker-match", turnId });
+        const name = await identifyVoice(samples, participants, embed);
+        if (socket === ws && name) emit({ type: "speaker-match", turnId, name });
       }
     } catch {
       speakerModelFailed = true;
@@ -378,7 +479,7 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
       checkingTurns = false;
     }
   }
-  return new Promise<void>((resolve, reject) => {
+  return new Promise<string>((resolve, reject) => {
     let opened = false;
     ws.on("open", () => {
       if (socket !== ws) {
@@ -406,7 +507,7 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
       }, 5000);
       emit({ type: "status", state: "listening" });
       void warmLocalAnswer();
-      resolve();
+      resolve(id);
     });
     ws.on("pong", () => {
       lastPong = Date.now();
@@ -426,9 +527,12 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
         emit({ ...turn, type: "turn", id: turnId, timestamp: time,
           targetLanguage: mode === "bilingual" ? (turn.sourceLanguage === "zh" ? "ko" : turn.sourceLanguage === "ko" ? "zh" : undefined) : mode,
         });
-        if (audio && turn.justFinalized && turn.speaker && turn.speakerStartMs !== undefined &&
-          turn.speakerEndMs !== undefined && !speakerModelFailed) {
-          pendingTurns.set(turnId, { startMs: turn.speakerStartMs, endMs: turn.speakerEndMs });
+        if (turn.final && turn.original) review?.caption(turn);
+        if (turn.justFinalized && turn.speaker && turn.original) {
+          const { speakerStartMs: startMs, speakerEndMs: endMs } = turn;
+          const range = startMs !== undefined && endMs !== undefined ? { startMs, endMs } : undefined;
+          review?.speaker(turn.speaker, turn.original, range);
+          if (audio && range && participants.length && !speakerModelFailed) pendingTurns.set(turnId, range);
         }
       }
       if (pendingTurns.size) void identifyTurns();
@@ -480,6 +584,15 @@ void app.whenReady().then(async () => {
     }
   } catch {
     /* Voiceprint has not been enrolled, or cannot be decrypted on this Mac. */
+  }
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      const parsed = JSON.parse(safeStorage.decryptString(await readFile(participantVoiceprintPath()))) as typeof participantVoiceprints;
+      participantVoiceprints = parsed.filter(({ name, profile }) => typeof name === "string" && name !== "我" &&
+        profile?.version === 1 && profile.embedding?.length === 512 && profile.embedding.every(Number.isFinite));
+    }
+  } catch {
+    /* No confirmed participant voiceprints are stored. */
   }
   window = new BrowserWindow({
     width: 1240,
@@ -553,13 +666,74 @@ void app.whenReady().then(async () => {
     mkdirSync(recordsPath(), { recursive: true, mode: 0o700 });
     return shell.openPath(recordsPath());
   });
-  handle("recording:archive", async (data: unknown) => {
+  handle("recording:archive", async (data: unknown, sessionId: unknown) => {
     if (!(data instanceof ArrayBuffer) || !data.byteLength || data.byteLength > 256 * 1024 * 1024)
       throw new Error("录音文件无效或超过 256 MB。");
     await mkdir(recordsPath(), { recursive: true, mode: 0o700 });
     const destination = path.join(recordsPath(), `录音-${Date.now()}-${randomUUID()}.webm`);
     await writeFile(destination, Buffer.from(data), { mode: 0o600 });
+    const review = typeof sessionId === "string" ? recordingReviews.get(sessionId) : undefined;
+    if (review && typeof sessionId === "string" && !review.path) {
+      review.path = destination;
+      void reviewGlossary(sessionId, review);
+    }
     return destination;
+  });
+  handle("recording:history", () => [...recordingReviews].flatMap(([sessionId, review]) => {
+    const timestamp = Number(review.path && path.basename(review.path).split("-")[1]);
+    return timestamp ? [{ sessionId, timestamp, review: review.snapshot() }] : [];
+  }).sort((a, b) => b.timestamp - a.timestamp));
+  handle("recording:speaker-sample", async (sessionId: unknown, number: unknown, index: unknown) => {
+    const review = savedRecording(sessionId);
+    const speaker = typeof number === "string" ? review.speakers.get(number) : undefined;
+    const offset = typeof index === "number" && Number.isInteger(index) ? speaker?.sampleStarts[index] : undefined;
+    if (offset === undefined) throw new Error("这段试听不可用。");
+    return speakerSampleWav(await reviewSample(review, offset));
+  });
+  handle("recording:confirm-speaker", async (sessionId: unknown, number: unknown, input: unknown) => {
+    const review = savedRecording(sessionId);
+    const speaker = typeof number === "string" ? review.speakers.get(number) : undefined;
+    const name = typeof input === "string" ? input.trim() : "";
+    if (!speaker || speaker.sampleStarts.length !== 3) throw new Error("此说话人的清晰样本不足。");
+    if (!name || name.length > 80 || name === "我" || /[\r\n]/.test(name)) throw new Error("请输入参与者的姓名或代号。");
+    if (active || socket) throw new Error("请先暂停翻译再保存参与者声纹。");
+    if (speaker.name || participantVoiceprints.some((item) => item.name.toLowerCase() === name.toLowerCase()))
+      throw new Error("此说话人已保存，或该姓名已有声纹。");
+    const samples = await Promise.all(speaker.sampleStarts.map((offset) => reviewSample(review, offset)));
+    const profile = await createVoiceprintFromClips(samples, speakerModelPath());
+    if (active || socket || recordingReviews.get(sessionId as string) !== review) throw new Error("当前录音状态已变化，请重试。");
+    if (speaker.name || participantVoiceprints.some((item) => item.name.toLowerCase() === name.toLowerCase()))
+      throw new Error("此说话人已保存，或该姓名已有声纹。");
+    saveParticipants([...participantVoiceprints, { name, profile }]);
+    speaker.name = name;
+    publishReview(sessionId as string, review);
+  });
+  handle("voiceprint:list-speakers", () => participantVoiceprints.map(({ name }) => name));
+  handle("voiceprint:delete-speaker", (name: unknown) => {
+    if (active || socket) throw new Error("请先暂停翻译再删除参与者声纹。");
+    saveParticipants(participantVoiceprints.filter((profile) => profile.name !== name));
+  });
+  handle("recording:retry-glossary", (sessionId: unknown) => {
+    const review = savedRecording(sessionId);
+    if (review.glossary.state === "error") void reviewGlossary(sessionId as string, review);
+  });
+  handle("recording:apply-glossary", (sessionId: unknown, indexes: unknown) => {
+    const review = savedRecording(sessionId);
+    if (active || socket) throw new Error("请先暂停翻译再更新词汇表。");
+    if (!safeStorage.isEncryptionAvailable()) throw new Error("系统安全存储不可用。");
+    if (review.glossary.state !== "ready" || !Array.isArray(indexes) || !indexes.length ||
+      indexes.some((index) => !Number.isInteger(index) || !review.glossary.suggestions[index]))
+      throw new Error("请选择要保存的词条。");
+    const next = { ...settings, terms: mergeRecordingGlossary(settings.terms, indexes.map((index) => review.glossary.suggestions[index])) };
+    if (next.terms.length > 10000) throw new Error("词汇表已达到长度上限。");
+    const file = settingsPath();
+    writeFileSync(file + ".tmp", safeStorage.encryptString(JSON.stringify(next)), { mode: 0o600 });
+    renameSync(file + ".tmp", file);
+    settings = next;
+    const applied = new Set(indexes);
+    review.glossary.suggestions = review.glossary.suggestions.filter((_, index) => !applied.has(index));
+    publishReview(sessionId as string, review);
+    return status();
   });
   handle("recording:save", async (data: unknown) => {
     if (!(data instanceof ArrayBuffer) || !data.byteLength || data.byteLength > 256 * 1024 * 1024)
@@ -735,7 +909,11 @@ void app.whenReady().then(async () => {
     flushArchive();
   });
   app.on("window-all-closed", () => app.quit());
-  app.on("before-quit", () => { workSource?.controller.abort(); workSource?.watcher?.close(); clearTimeout(workSource?.timer); stopSocket(); flushArchive(); });
+  app.on("before-quit", () => {
+    for (const review of recordingReviews.values()) review.controller?.abort();
+    workSource?.controller.abort(); workSource?.watcher?.close(); clearTimeout(workSource?.timer); stopSocket(); flushArchive();
+  });
+  await restoreRecordingReviews();
   if (app.isPackaged)
     await window.loadFile(path.join(here, "../dist/index.html"),
       process.argv.includes("--settings") ? { query: { settings: "1" } } : {});

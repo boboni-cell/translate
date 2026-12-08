@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SonioxTurns } from "../electron/soniox.js";
 import { serviceError } from "../electron/translation.js";
-import { cosine, downsamplePcm16, matchesVoiceprint, SpeakerAudio } from "../electron/speaker.js";
+import { cosine, downsamplePcm16, identifyVoice, SpeakerAudio } from "../electron/speaker.js";
+import { mergeRecordingGlossary, RecordedMeeting, speakerSampleWav } from "../electron/recording-review.js";
 import { parseWorkNote, rankWorkFiles } from "../electron/work-context.js";
 import { buildWorkPrompt } from "../electron/ollama.js";
 import { buildConversationPrompt, buildWorkQuestionPrompt } from "../electron/ai.js";
@@ -97,15 +98,38 @@ test("speaker audio uses the finished turn's complete interval, including across
 });
 
 test("a weak or mismatching part keeps the finished turn unconfirmed", async () => {
-  const reference = [1, 0];
+  const references = [{ name: "我", embedding: [1, 0] }, { name: "第二位", embedding: [0, 1] }];
   const turn = new Float32Array(64000);
   turn.fill(1, 32000);
   const mixed = (samples: Float32Array) => Promise.resolve(samples[0] === 0 ? [1, 0] : [0, 1]);
-  assert.equal(await matchesVoiceprint(turn, reference, mixed), false);
-  assert.equal(await matchesVoiceprint(turn, reference, async () => [0.8, 0.6]), false);
-  assert.equal(await matchesVoiceprint(turn, reference, async () => [0.887, Math.sqrt(1 - 0.887 ** 2)]), false);
-  assert.equal(await matchesVoiceprint(turn, reference, async () => [1, 0]), true);
-  assert.equal(await matchesVoiceprint(turn.subarray(0, 63999), reference, async () => [1, 0]), false);
+  assert.equal(await identifyVoice(turn, references, mixed), undefined);
+  assert.equal(await identifyVoice(turn, references, async () => [0.8, 0.6]), undefined);
+  assert.equal(await identifyVoice(turn, references, async () => [0.887, Math.sqrt(1 - 0.887 ** 2)]), undefined);
+  assert.equal(await identifyVoice(turn, references, async () => [1, 0]), "我");
+  assert.equal(await identifyVoice(turn, references, async () => [0, 1]), "第二位");
+  assert.equal(await identifyVoice(turn.subarray(0, 63999), references, async () => [1, 0]), undefined);
+  assert.equal(await identifyVoice(turn, [...references, { name: "相近声纹", embedding: [0.985, 0.17] }], async () => [1, 0]), undefined);
+});
+
+test("a recording restores six speaker candidates with nonoverlapping audition ranges and no voiceprints", () => {
+  const review = new RecordedMeeting();
+  for (let index = 1; index <= 6; index++) review.speaker(String(index), "会议片段");
+  review.speaker("6", "会议片段", { startMs: 20000, endMs: 30000 });
+  review.speaker("6", "会议片段", { startMs: 24000, endMs: 33000 });
+  const metadata = JSON.stringify(review.metadata("session"));
+  const restored = RecordedMeeting.restore(metadata, "/test/recording.webm");
+  assert.equal(restored.sessionId, "session");
+  assert.deepEqual(restored.review.speakers.get("6")?.sampleStarts, [20000, 24000, 28000]);
+  assert.deepEqual(restored.review.snapshot().speakers.map(({ number, sampleCount, name }) => [number, sampleCount, name]), [
+    ["1", 0, undefined], ["2", 0, undefined], ["3", 0, undefined], ["4", 0, undefined], ["5", 0, undefined], ["6", 3, undefined],
+  ]);
+  assert.equal(new DataView(speakerSampleWav(new Float32Array(64000))).getUint32(40, true), 128000);
+});
+
+test("reviewed terms replace only the matching translation entry", () => {
+  assert.equal(mergeRecordingGlossary("Toss, 리퍼럴 코드, 리퍼럴 코드 → 转发码", [
+    { source: "리퍼럴 코드", target: "推荐码", evidence: "示例", offset: 0 },
+  ]), "Toss\n리퍼럴 코드\n리퍼럴 코드 → 推荐码");
 });
 
 test("speaker changes split caption rows and keep bilingual translations with their speaker", () => {
@@ -196,6 +220,7 @@ test("translation direction changes both recognition hints and translation targe
 test("automatic two-way mode keeps one Chinese–Korean session", async () => {
   const { sonioxConfig } = await import("../electron/soniox.js");
   const config = sonioxConfig(48000, "bilingual");
+  assert.equal(config.model, "stt-rt-v6");
   assert.deepEqual(config.translation, { type: "two_way", language_a: "ko", language_b: "zh" });
   assert.deepEqual(config.language_hints, ["ko", "zh"]);
   assert.equal(config.enable_endpoint_detection, true);

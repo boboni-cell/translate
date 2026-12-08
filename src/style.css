@@ -1986,6 +1986,16 @@ svg {
 .recordings-modal {
   width: min(620px, 90vw);
 }
+.recording-review {
+  display: grid;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--border, #d9dce3);
+}
+.recording-review h3, .recording-review p { margin: 0; }
+.speaker-review-item { display: grid; justify-items: start; gap: 6px; padding-block: 6px; }
+.speaker-review-actions, .glossary-review-item { display: flex; align-items: flex-start; gap: 8px; }
+.glossary-review-item small { display: block; }
 
 .recording-item {
   display: flex;

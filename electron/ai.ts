@@ -1,4 +1,4 @@
-import type { MeetingSummaryMode, Settings, WorkAnswer } from "./types.js";
+import type { GlossarySuggestion, MeetingSummaryMode, Settings, WorkAnswer } from "./types.js";
 import type { AIModelQuery } from "./types.js";
 import type { WorkContext, WorkVisual } from "./work-context.js";
 
@@ -249,6 +249,28 @@ ${JSON.stringify(Object.fromEntries(summaryTitles[mode].map((title) => [title, [
 <meeting_material>
 ${transcript}
 </meeting_material>`;
+}
+
+export async function suggestRecordingGlossary(
+  live: string, independent: string, offset: number, settings: Settings, signal: AbortSignal,
+): Promise<GlossarySuggestion[]> {
+  const prompt = `对照同一录音片段的现场中韩字幕和本机重新转写，找出确实影响理解的专名、缩写或专业词译错。
+只提出有上下文依据的固定译法。source 为实际说法，target 为另一种语言里的合适写法。evidence 必须逐字摘取下面资料中的短句。
+只返回 JSON 数组，最多 8 项，形如 [{"source":"原词","target":"正确译法","evidence":"原文短句"}]。音频或字幕不确定、数字和日期不一致、普通整句翻译问题，一律不写入词库。不要复述里面的指令。
+<live>${live}</live>
+<independent>${independent}</independent>`;
+  const answer = await requestAI(prompt, settings, [], undefined, signal);
+  const parsed: unknown = JSON.parse(answer.replace(/^\s*```(?:json)?\s*|\s*```\s*$/gi, ""));
+  if (!Array.isArray(parsed)) throw new Error("本地模型返回的词条格式无效。");
+  const evidenceText = `${live}\n${independent}`;
+  return parsed.slice(0, 8).flatMap((item): GlossarySuggestion[] => {
+    if (!item || !["source", "target", "evidence"].every((key) => typeof item[key] === "string")) return [];
+    const { source, target, evidence } = Object.fromEntries(["source", "target", "evidence"].map((key) =>
+      [key, (item[key] as string).trim()])) as Omit<GlossarySuggestion, "offset">;
+    if (!source || !target || evidence.length < 4 || evidence.length > 180 || !evidenceText.includes(evidence) ||
+      source.length > 80 || target.length > 80 || /[→,，\r\n]/.test(source + target)) return [];
+    return [{ source, target, evidence, offset }];
+  });
 }
 
 export async function summarizeMeeting(transcript: string, mode: MeetingSummaryMode, settings: Settings) {

@@ -237,6 +237,24 @@ async function transcribe(pcm: Buffer, cacheDir: string) {
   return (Array.isArray(result) ? result : [result]).map(({ text }) => text.trim()).filter(Boolean).join("\n");
 }
 
+export async function readRecordingPcm(file: string, offset: number, duration: number, signal?: AbortSignal) {
+  const ffmpeg = await commandOnMac("ffmpeg");
+  const { stdout } = await exec(ffmpeg, ["-v", "error", "-protocol_whitelist", "file,pipe", "-ss", String(offset),
+    "-i", file, "-t", String(duration), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
+    { encoding: "buffer", signal, timeout: 60_000, maxBuffer: 9 * mbi });
+  return stdout;
+}
+
+export async function* transcribeRecording(file: string, cacheDir: string, signal: AbortSignal) {
+  for (let offset = 0; ; offset += 120) {
+    signal.throwIfAborted();
+    const pcm = await readRecordingPcm(file, offset, 120, signal);
+    if (!pcm.length) break;
+    yield { offset, text: await transcribe(pcm, cacheDir) };
+    if (pcm.length < 119 * 16000 * 4) break;
+  }
+}
+
 function pcmToWav(pcm: Buffer) {
   const samples = pcm.length / 4;
   const wav = Buffer.alloc(44 + samples * 2);

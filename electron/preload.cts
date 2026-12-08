@@ -5,10 +5,17 @@ const api: DesktopAPI = {
   saveSettings: (settings: Settings) =>
     ipcRenderer.invoke("settings:save", settings),
   openEnvFile: () => ipcRenderer.invoke("settings:open-env"),
-  start: (sampleRate, consent, sourceLanguage) =>
-    ipcRenderer.invoke("session:start", sampleRate, consent, sourceLanguage),
+  start: (sampleRate, consent, sourceLanguage, recording) =>
+    ipcRenderer.invoke("session:start", sampleRate, consent, sourceLanguage, recording),
   openRecords: () => ipcRenderer.invoke("records:open"),
-  archiveRecording: (data) => ipcRenderer.invoke("recording:archive", data),
+  archiveRecording: (data, sessionId) => ipcRenderer.invoke("recording:archive", data, sessionId),
+  recordingHistory: () => ipcRenderer.invoke("recording:history"),
+  speakerSample: (sessionId, number, index) => ipcRenderer.invoke("recording:speaker-sample", sessionId, number, index),
+  confirmSpeaker: (sessionId, number, name) => ipcRenderer.invoke("recording:confirm-speaker", sessionId, number, name),
+  savedSpeakers: () => ipcRenderer.invoke("voiceprint:list-speakers"),
+  deleteSpeaker: (name) => ipcRenderer.invoke("voiceprint:delete-speaker", name),
+  retryGlossary: (sessionId) => ipcRenderer.invoke("recording:retry-glossary", sessionId),
+  applyGlossary: (sessionId, indexes) => ipcRenderer.invoke("recording:apply-glossary", sessionId, indexes),
   saveRecording: (data) => ipcRenderer.invoke("recording:save", data),
   enrollVoiceprint: (samples, sampleRate) => ipcRenderer.invoke("voiceprint:enroll", samples, sampleRate),
   deleteVoiceprint: () => ipcRenderer.invoke("voiceprint:delete"),

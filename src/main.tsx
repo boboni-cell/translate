@@ -35,6 +35,7 @@ import type {
   MeetingSummaryMode,
   WorkIndexStatus,
   TranslationMode,
+  RecordingReview,
 } from "../electron/types";
 import { Microphone, microphoneError } from "./audio";
 import "./style.css";
@@ -43,6 +44,7 @@ import { isQuestion, turnText, type MeetingTurn } from "./meeting";
 import { professionCategories, professionPresets, professionTerms, professionTermCount } from "./professions";
 import { applySkin, readSkin, saveSkin, skins, type SkinId } from "./themes";
 import { PixelBow, PixelHeart, PixelStar, LabClip, LabStamp, DoodleMascot } from "./cupid-art";
+import { RecordingReviewPanel } from "./recording-review";
 declare global {
   interface Window {
     desktop?: DesktopAPI;
@@ -187,15 +189,18 @@ function App() {
   const seenTurn = useRef("");
   const queuedQuestion = useRef<MeetingTurn | undefined>(undefined);
   const [segments, setSegments] = useState<Segment[]>([]);
-  const [matchedTurns, setMatchedTurns] = useState<Set<string>>(() => new Set());
+  const [matchedTurns, setMatchedTurns] = useState<Record<string, string>>({});
   const [speakerError, setSpeakerError] = useState(false);
+  const [recordingReviews, setRecordingReviews] = useState<Record<string, RecordingReview>>({});
+  const [recordingHistory, setRecordingHistory] = useState<Awaited<ReturnType<DesktopAPI["recordingHistory"]>>>([]);
+  const [openReview, setOpenReview] = useState<string>();
   const [interim, setInterim] = useState("");
   const [error, setError] = useState("");
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [device, setDevice] = useState("");
   const [level, setLevel] = useState(0);
   const [recordEnabled, setRecordEnabled] = useState(false);
-  const [recordings, setRecordings] = useState<{ id: string; blob: Blob; url: string; name: string; saved: boolean }[]>([]);
+  const [recordings, setRecordings] = useState<{ id: string; sessionId: string; blob: Blob; url: string; name: string; saved: boolean }[]>([]);
   const [savingRecording, setSavingRecording] = useState("");
   const [consent, setConsent] = useState(false);
   const [seconds, setSeconds] = useState(0);
@@ -209,6 +214,12 @@ function App() {
   const busy = state === "connecting" || state === "listening";
   const configured = settings?.soniox || settings?.trial;
   const modalOpen = showSettings || showAISettings || showHelp || showVoiceprint || showWorkContext || showRecordings || confirmClear;
+  useEffect(() => {
+    if (showRecordings) void api?.recordingHistory?.().then((history) => {
+      setRecordingHistory(history);
+      setRecordingReviews((latest) => ({ ...Object.fromEntries(history.map(({ sessionId, review }) => [sessionId, review])), ...latest }));
+    }).catch((err) => setError(microphoneError(err)));
+  }, [showRecordings]);
   const assistantVisible = showAssistant || !!meetingSummary;
   const dockControl = <button className="assistant-dock" onClick={() => setAssistantLayout((layout) =>
     ({ ...layout, dock: layout.dock === "right" ? "top" : "right" }))}>
@@ -275,9 +286,11 @@ function App() {
           ...previous, workSource: event.folder || undefined, workIndex: event.index, workIndexRevision: event.revision,
         } : previous);
       } else if (event.type === "speaker-match") {
-        setMatchedTurns((previous) => new Set(previous).add(event.turnId));
+        setMatchedTurns((previous) => ({ ...previous, [event.turnId]: event.name }));
       } else if (event.type === "speaker-error") {
         setSpeakerError(true);
+      } else if (event.type === "recording-review") {
+        setRecordingReviews((previous) => ({ ...previous, [event.sessionId]: event.review }));
       } else if (event.type === "turn") {
         setTurns((items) => {
           const index = items.findIndex((item) => item.id === event.id);
@@ -381,7 +394,7 @@ function App() {
       const rate = await mic.prepare(device);
       if (current !== generation.current) return;
       await refreshDevices();
-      await api.start(rate, consent, sourceLanguage);
+      const sessionId = await api.start(rate, consent, sourceLanguage, recordEnabled);
       if (current !== generation.current) {
         mic.stop();
         return;
@@ -391,8 +404,8 @@ function App() {
         const name = new Date().toLocaleString("zh-CN", { hour12: false });
         mic.startRecording((blob) => {
           const id = crypto.randomUUID();
-          setRecordings((items) => [...items, { id, blob, url: URL.createObjectURL(blob), name, saved: false }]);
-          void blob.arrayBuffer().then((data) => api.archiveRecording(data)).then(() => {
+          setRecordings((items) => [...items, { id, sessionId, blob, url: URL.createObjectURL(blob), name, saved: false }]);
+          void blob.arrayBuffer().then((data) => api.archiveRecording(data, sessionId)).then(() => {
             setRecordings((items) => items.map((item) => item.id === id ? { ...item, saved: true } : item));
           }).catch(() => setError("录音自动保存失败，请使用「保存录音」手动保存。"));
         });
@@ -492,7 +505,7 @@ function App() {
     await api?.clear();
     setSegments([]);
     setTurns([]);
-    setMatchedTurns(new Set());
+    setMatchedTurns({});
     setSpeakerError(false);
     seenTurn.current = "";
     setSeconds(0);
@@ -757,8 +770,7 @@ function App() {
                             {segment.sourceLanguage === "zh" ? "中文原文" : segment.sourceLanguage === "ko" ? "韩语原文" : "原文"}
                           </span>
                           {segment.speaker && <span className="lang-tag">
-                            {matchedTurns.has(segment.id)
-                              ? "我" : `说话人 ${segment.speaker} · 身份未确认`}
+                            { `说话人 ${segment.speaker} · ${matchedTurns[segment.id] ?? "身份未确认"}` }
                           </span>}
                           <time>
                             {new Date(segment.timestamp).toLocaleTimeString(
@@ -964,18 +976,36 @@ function App() {
           <section className="modal recordings-modal" role="dialog" aria-modal="true" aria-labelledby="recordings-title">
             <button className="modal-close icon-button" aria-label="关闭录音列表" onClick={() => setShowRecordings(false)}><X size={18} /></button>
             <h2 id="recordings-title">本地录音</h2>
-            {!recordings.length && <p>暂无本次录音。</p>}
-          {recordings.map((item) => <div className="recording-item" key={item.id}>
+            {!recordings.length && !recordingHistory.length && <p>暂无录音。</p>}
+          {recordings.map((item) => <React.Fragment key={item.id}><div className="recording-item">
             <span>{item.name} · {(item.blob.size / 1024 / 1024).toFixed(1)} MB · {item.saved ? "已保存" : "未保存"}</span>
             <audio controls src={item.url} preload="metadata" />
             <button disabled={!!savingRecording} onClick={() => void saveRecording(item.id, item.blob)}>
               {savingRecording === item.id ? "保存中…" : "保存录音"}</button>
+            {recordingReviews[item.sessionId] && <button aria-expanded={openReview === item.id}
+              onClick={() => setOpenReview(openReview === item.id ? undefined : item.id)}>
+              {openReview === item.id ? "收起复盘" : "录音复盘"}</button>}
             <button onClick={() => {
               if (!item.saved && !window.confirm("放弃这段未保存的录音？")) return;
               URL.revokeObjectURL(item.url);
               setRecordings((items) => items.filter((recording) => recording.id !== item.id));
             }}>移除</button>
-          </div>)}
+          </div>
+          {openReview === item.id && api && recordingReviews[item.sessionId] && <RecordingReviewPanel
+            sessionId={item.sessionId} api={api} review={recordingReviews[item.sessionId]} busy={busy} updated={applySettings} />}
+          </React.Fragment>)}
+          {recordingHistory.filter((entry) => !recordings.some((item) => item.sessionId === entry.sessionId)).map((entry) =>
+            <React.Fragment key={entry.sessionId}>
+              <div className="recording-item">
+                <span>{new Date(entry.timestamp).toLocaleString("zh-CN", { hour12: false })} · 已保存</span>
+                <button aria-expanded={openReview === entry.sessionId}
+                  onClick={() => setOpenReview(openReview === entry.sessionId ? undefined : entry.sessionId)}>
+                  {openReview === entry.sessionId ? "收起复盘" : "录音复盘"}
+                </button>
+              </div>
+              {openReview === entry.sessionId && api && <RecordingReviewPanel sessionId={entry.sessionId}
+                api={api} review={recordingReviews[entry.sessionId] ?? entry.review} busy={busy} updated={applySettings} />}
+            </React.Fragment>)}
           </section>
         </div>}
       </main>
@@ -1050,7 +1080,7 @@ function App() {
               <li><strong>工作资料：</strong>「工作文件」用当前 AI 模型预读所选资料。看到「索引可用」即可结合已读取的信息回答。</li>
               <li><strong>会议总结：</strong>会中可随时点「总结到目前为止」，暂停后可点「生成会后纪要」。</li>
               <li><strong>隐私：</strong>本地模型不上传工作资料；云端模型会接收本次回答所需的文字和图像。API Key 使用系统安全存储加密。</li>
-              <li><strong>声纹：</strong>本机逐段比对已结束的发言。只有语音足够且各段都高度匹配时才标记「我」，其他发言显示说话人编号和「身份未确认」。</li>
+              <li><strong>声纹：</strong>字幕保留说话人编号，本机逐段确认后补上「我」或已保存的姓名。录音结束后，可以在录音复盘里试听和确认参与者声纹。</li>
             </ol>
             <p className="modal-note">
               暂停会停止收音和新请求；断网期间的语音不会补录。字幕自动保存到本地「文稿/听译记录」。字幕按发言时间排列，译文到达时补到对应发言下方。
@@ -1265,10 +1295,14 @@ function VoiceprintDialog({ api, device, enrolled, close, updated }: {
   const [processing, setProcessing] = useState(false);
   const [error, setError] = useState("");
   const [level, setLevel] = useState(0);
+  const [participants, setParticipants] = useState<string[]>([]);
   const mic = useRef<Microphone | null>(null);
   const run = useRef(0);
   const active = step > 0 || processing;
   useEffect(() => () => { run.current++; mic.current?.stop(); }, []);
+  useEffect(() => {
+    void api?.savedSpeakers?.().then(setParticipants).catch((err) => setError(microphoneError(err)));
+  }, [api]);
 
   async function enroll() {
     if (!api) return;
@@ -1330,6 +1364,19 @@ function VoiceprintDialog({ api, device, enrolled, close, updated }: {
         <i style={{ width: `${Math.min(100, level * 900)}%` }} />
       </div>}
       <p className="modal-note"><ShieldCheck size={14} /> 声纹只保存在这台 Mac，不会发送至 Soniox、Grok 或其他服务。</p>
+      {participants.length > 0 && <div className="recording-review">
+        <h3>已保存的参与者</h3>
+        {participants.map((name) => <div className="speaker-review-actions" key={name}>
+          <span>{name}</span>
+          <button disabled={active} onClick={async () => {
+            if (!api || !window.confirm(`删除「${name}」的声纹？`)) return;
+            try {
+              await api.deleteSpeaker(name);
+              setParticipants(await api.savedSpeakers());
+            } catch (err) { setError(microphoneError(err)); }
+          }}>删除声纹</button>
+        </div>)}
+      </div>}
       {error && <p role="alert" className="form-error">{error}</p>}
       <div className="modal-actions">
         {active ? <button onClick={cancel}>取消录入</button> : <>
@@ -1427,7 +1474,7 @@ function SettingsDialog({
           <input autoFocus id="soniox" type="password" autoComplete="off"
             placeholder={settings?.soniox ? "留空保留已保存的密钥" : "留空使用 6 小时免费试用"}
             value={sonioxKey} onChange={(e) => setSoniox(e.target.value)} disabled={busy} />
-          <p className="modal-note">stt-rt-v5 · 默认自动双向中韩互译</p>
+          <p className="modal-note">stt-rt-v6 · 默认自动双向中韩互译</p>
           <p className="modal-note env-note">
             <ShieldCheck size={14} />
             Soniox 语音接口已内置。免费试用无需填写 Key；自有 Key 也可在环境文件填写。

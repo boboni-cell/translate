@@ -118,8 +118,8 @@ test("stream updates retain one row and clear discards the session", async ({
       timestamp: Date.now(), final: true, speaker: "1" });
   });
   await expect(rows.nth(0)).toContainText("说话人 1 · 身份未确认");
-  await page.evaluate(() => (window as any).testEmit({ type: "speaker-match", turnId: "one" }));
-  await expect(rows.nth(0).getByText("我", { exact: true })).toBeVisible();
+  await page.evaluate(() => (window as any).testEmit({ type: "speaker-match", turnId: "one", name: "我" }));
+  await expect(rows.nth(0).getByText("说话人 1 · 我", { exact: true })).toBeVisible();
   await expect(rows.nth(0)).toContainText("你好。");
   await expect(rows.nth(1)).toContainText("说话人 1 · 身份未确认");
   await page.getByRole("button", { name: "清除字幕", exact: true }).click();
@@ -565,8 +565,22 @@ test("local recording is opt-in, can be previewed and saved after pause", async 
     Object.assign(window, { desktop: {
       settings: async () => ({ soniox: true, secureStorage: true, role: "", terms: "" }),
       onEvent: (fn: typeof listener) => { listener = fn; return () => {}; },
-      start: async () => listener({ type: "status", state: "listening" }), audio: () => {}, pause: async () => {}, clear: async () => {},
-      archiveRecording: async () => "saved.webm",
+      start: async () => { listener({ type: "status", state: "listening" }); return "recorded-session"; },
+      audio: () => {}, pause: async () => {}, clear: async () => {},
+      archiveRecording: async (_data: ArrayBuffer, sessionId: string) => {
+        listener({ type: "recording-review", sessionId, review: {
+          speakers: [{ number: "6", excerpt: "会议样本", sampleCount: 3 }],
+          glossary: { state: "ready", suggestions: [{ source: "토스", target: "Toss", evidence: "토스 공식 계정", offset: 0 }] },
+        } });
+        return "saved.webm";
+      },
+      confirmSpeaker: async (_sessionId: string, _number: string, name: string) => {
+        (window as any).confirmedSpeaker = name;
+      },
+      applyGlossary: async (_sessionId: string, indexes: number[]) => {
+        (window as any).appliedGlossary = indexes;
+        return { soniox: true, secureStorage: true, terms: "토스 → Toss" };
+      },
       saveRecording: async (data: ArrayBuffer) => data.byteLength > 0,
     } });
   });
@@ -584,6 +598,17 @@ test("local recording is opt-in, can be previewed and saved after pause", async 
   await expect(page.locator(".recording-item audio")).toBeVisible();
   await page.getByRole("button", { name: "保存录音", exact: true }).click();
   await expect(page.locator(".recording-item")).toContainText("已保存");
+  await page.getByRole("button", { name: "录音复盘" }).click();
+  await expect(page.getByText("说话人 6", { exact: true })).toBeVisible();
+  await page.getByRole("textbox", { name: "姓名或代号" }).fill("同事");
+  const saveSpeaker = page.getByRole("button", { name: "保存此人声纹" });
+  await expect(saveSpeaker).toBeDisabled();
+  await page.getByRole("checkbox", { name: /已获得此人同意/ }).check();
+  await saveSpeaker.click();
+  expect(await page.evaluate(() => (window as any).confirmedSpeaker)).toBe("同事");
+  await page.getByRole("checkbox", { name: /토스 → Toss/ }).check();
+  await page.getByRole("button", { name: "更新选中词条" }).click();
+  expect(await page.evaluate(() => (window as any).appliedGlossary)).toEqual([0]);
   await page.getByRole("button", { name: "移除", exact: true }).click();
   await expect(page.locator(".recording-item")).toHaveCount(0);
   await context.close();
