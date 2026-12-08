@@ -189,7 +189,12 @@ async function restoreRecordingReviews() {
 
 async function reviewSample(review: RecordedMeeting, offset: number) {
   const pcm = await readRecordingPcm(review.path!, offset / 1000, 4);
-  return new Float32Array(new Uint8Array(pcm).buffer);
+  const samples = new Float32Array(new Uint8Array(pcm).buffer);
+  if (samples.length < 62400) throw new Error("录音中这段试听不完整。");
+  // WebM/Opus can trim a few milliseconds of decoder pre-skip at the start.
+  const clip = new Float32Array(64000);
+  clip.set(samples.subarray(0, clip.length));
+  return clip;
 }
 const workSourcePath = () => path.join(app.getPath("userData"), "work-source.json");
 async function ensureEnvFile() {
