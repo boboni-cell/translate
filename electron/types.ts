@@ -31,7 +31,9 @@ export type SessionEvent =
       message?: string;
     }
   | { type: "interim"; text: string }
-  | { type: "turn"; id: string; original: string; timestamp: number; final: boolean; translation?: string; sourceLanguage?: string; targetLanguage?: string }
+  | { type: "turn"; id: string; original: string; timestamp: number; final: boolean; translation?: string; sourceLanguage?: string; targetLanguage?: string; speaker?: string; speakerKey?: string }
+  | { type: "speaker-match"; speakerKey: string }
+  | { type: "speaker-error" }
   | { type: "answer-progress"; requestId: string; answer: WorkAnswer }
   | { type: "work-index"; folder: string; revision: number; index?: WorkIndexStatus }
   | {

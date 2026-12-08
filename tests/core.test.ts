@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SonioxTurns } from "../electron/soniox.js";
 import { serviceError } from "../electron/translation.js";
-import { cosine, downsamplePcm16 } from "../electron/speaker.js";
+import { cosine, downsamplePcm16, SpeakerAudio } from "../electron/speaker.js";
 import { parseWorkNote, rankWorkFiles } from "../electron/work-context.js";
 import { buildWorkPrompt } from "../electron/ollama.js";
 import { buildConversationPrompt, buildWorkQuestionPrompt } from "../electron/ai.js";
@@ -79,6 +79,38 @@ test("speaker embeddings use cosine similarity", () => {
   assert.ok(cosine([1, 1], [1, 0]) > 0.7);
 });
 
+test("speaker audio collects only that speaker's identified spans across short turns", () => {
+  const audio = new SpeakerAudio(16000);
+  for (const value of [8192, -8192, 16384]) {
+    audio.append(new Int16Array(32000).fill(value).buffer);
+  }
+  audio.remember("1", { id: 0, startMs: 0, endMs: 1500 });
+  audio.remember("2", { id: 1, startMs: 2000, endMs: 4000 });
+  assert.equal(audio.sample("1"), undefined);
+  audio.remember("1", { id: 2, startMs: 4000, endMs: 5500 });
+  const sample = audio.sample("1")!;
+  assert.equal(sample.length, 48000);
+  assert.equal(sample[0], 0.25);
+  assert.equal(sample[24000], 0.5);
+  assert.equal(audio.sample("1"), undefined);
+  assert.equal(audio.sample("2"), undefined);
+});
+
+test("speaker changes split caption rows and keep bilingual translations with their speaker", () => {
+  const tracker = new SonioxTurns();
+  const rows = tracker.accept({ tokens: [
+    { text: "안녕하세요", is_final: true, language: "ko", speaker: "1", start_ms: 0, end_ms: 1800 },
+    { text: "반갑습니다", is_final: true, language: "ko", speaker: "2", start_ms: 2100, end_ms: 4000 },
+    { text: "你好", is_final: true, translation_status: "translation", language: "zh", source_language: "ko", speaker: "1" },
+    { text: "很高兴见到你", is_final: true, translation_status: "translation", language: "zh", source_language: "ko", speaker: "2" },
+  ] });
+  assert.deepEqual(rows.map(({ speaker, original, translation, speakerStartMs, speakerEndMs }) =>
+    [speaker, original, translation, speakerStartMs, speakerEndMs]), [
+    ["1", "안녕하세요", "你好", 0, 1800],
+    ["2", "반갑습니다", "很高兴见到你", 2100, 4000],
+  ]);
+});
+
 test("provisional captions are replaced in place and endpoints start a new row", () => {
   const tracker = new SonioxTurns();
   const draft = tracker.accept({ tokens: [
@@ -135,4 +167,5 @@ test("automatic two-way mode keeps one Chinese–Korean session", async () => {
   assert.deepEqual(config.translation, { type: "two_way", language_a: "ko", language_b: "zh" });
   assert.deepEqual(config.language_hints, ["ko", "zh"]);
   assert.equal(config.enable_endpoint_detection, true);
+  assert.equal(config.enable_speaker_diarization, true);
 });

@@ -39,19 +39,31 @@ function normalize(values: ArrayLike<number>) {
   return Array.from(values, (value) => value / length);
 }
 
-export async function createVoiceprint(samples: ArrayBuffer[], sampleRate: number, cacheDir: string): Promise<Voiceprint> {
+const modelName = "Xenova/wavlm-base-plus-sv";
+async function loadSpeakerModel(cacheDir: string) {
   const { AutoModel, AutoProcessor, env } = await import("@huggingface/transformers");
   env.cacheDir = cacheDir;
-  const modelName = "Xenova/wavlm-base-plus-sv";
   const processor = await AutoProcessor.from_pretrained(modelName);
   const model = await AutoModel.from_pretrained(modelName, { dtype: "q8" });
+  return async (audio: Float32Array) => normalize((await model(await processor(audio))).embeddings.data);
+}
+
+let speakerModel: ReturnType<typeof loadSpeakerModel> | undefined;
+export function prepareSpeakerModel(cacheDir: string) {
+  speakerModel ??= loadSpeakerModel(cacheDir).catch((error) => {
+    speakerModel = undefined;
+    throw error;
+  });
+  return speakerModel;
+}
+
+export async function createVoiceprint(samples: ArrayBuffer[], sampleRate: number, cacheDir: string): Promise<Voiceprint> {
+  const embed = await prepareSpeakerModel(cacheDir);
   const embeddings: number[][] = [];
   for (const sample of samples) {
     const audio = downsamplePcm16(sample, sampleRate);
     if (audio.length < 16000 * 4) throw new Error("每段声纹至少需要 4 秒清晰语音。");
-    const inputs = await processor(audio);
-    const result = await model(inputs);
-    embeddings.push(normalize(result.embeddings.data));
+    embeddings.push(await embed(audio));
   }
   const similarities = [
     cosine(embeddings[0], embeddings[1]),
@@ -59,9 +71,69 @@ export async function createVoiceprint(samples: ArrayBuffer[], sampleRate: numbe
     cosine(embeddings[1], embeddings[2]),
   ];
   const consistency = Math.min(...similarities);
-  if (consistency < 0.72)
+  if (!Number.isFinite(consistency) || consistency < 0.72)
     throw new Error("三段录音差异较大，请在安静环境中使用同一个麦克风重新录入。");
   const average = normalize(embeddings[0].map((_, index) =>
     embeddings.reduce((sum, embedding) => sum + embedding[index], 0) / embeddings.length));
   return { version: 1, model: modelName, embedding: average, consistency, createdAt: Date.now() };
+}
+
+type SpeechRange = { id: number; startMs: number; endMs: number };
+
+export class SpeakerAudio {
+  private pcm: Int16Array;
+  private written = 0;
+  private ranges = new Map<string, SpeechRange[]>();
+  private lastSampleEnd = new Map<string, number>();
+
+  constructor(private sampleRate: number) {
+    this.pcm = new Int16Array(sampleRate * 30);
+  }
+
+  append(frame: ArrayBuffer) {
+    const samples = new Int16Array(frame);
+    const position = this.written % this.pcm.length;
+    const first = Math.min(samples.length, this.pcm.length - position);
+    this.pcm.set(samples.subarray(0, first), position);
+    this.pcm.set(samples.subarray(first), 0);
+    this.written += samples.length;
+  }
+
+  remember(speaker: string, range: SpeechRange) {
+    const previous = this.ranges.get(speaker) ?? [];
+    this.ranges.set(speaker, [...previous.filter((item) => item.id !== range.id), range]
+      .sort((a, b) => b.endMs - a.endMs).slice(0, 8));
+  }
+
+  sample(speaker: string) {
+    const earliest = Math.max(0, this.written - this.pcm.length);
+    const ranges = this.ranges.get(speaker);
+    if (!ranges?.length) return;
+    const lastEnd = this.lastSampleEnd.get(speaker) ?? 0;
+    const spans: { start: number; end: number }[] = [];
+    let length = 0;
+    let boundary = this.written;
+    for (const range of ranges) {
+      const end = Math.min(boundary, Math.floor(range.endMs * this.sampleRate / 1000));
+      const start = Math.max(earliest, Math.ceil(range.startMs * this.sampleRate / 1000),
+        Math.floor(lastEnd * this.sampleRate / 1000), end - (this.sampleRate * 4 - length));
+      if (end <= start) continue;
+      spans.unshift({ start, end });
+      length += end - start;
+      boundary = start;
+      if (length >= this.sampleRate * 4) break;
+    }
+    if (length < this.sampleRate * 3) return;
+    const result = new Int16Array(length);
+    let offset = 0;
+    for (const { start, end } of spans) {
+      const position = start % this.pcm.length;
+      const first = Math.min(end - start, this.pcm.length - position);
+      result.set(this.pcm.subarray(position, position + first), offset);
+      result.set(this.pcm.subarray(0, end - start - first), offset + first);
+      offset += end - start;
+    }
+    this.lastSampleEnd.set(speaker, spans.at(-1)!.end * 1000 / this.sampleRate);
+    return downsamplePcm16(result.buffer, this.sampleRate);
+  }
 }

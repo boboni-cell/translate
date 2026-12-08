@@ -17,7 +17,7 @@ import WebSocket from "ws";
 import { serviceError } from "./translation.js";
 import { sonioxConfig, sonioxContext, SonioxTurns, type SonioxResponse } from "./soniox.js";
 import type { AIModelQuery, Settings, SettingsStatus, SessionEvent, TranslationMode, WorkIndexStatus, WorkAnswer } from "./types.js";
-import { createVoiceprint, type Voiceprint } from "./speaker.js";
+import { cosine, createVoiceprint, prepareSpeakerModel, SpeakerAudio, type Voiceprint } from "./speaker.js";
 import { WorkIndex } from "./work-context.js";
 import { analyzeWorkContext, localModelStatus } from "./ollama.js";
 import { analyzeConversation, askWorkQuestion, listAIModels, summarizeMeeting, readWorkWithAI, readWorkAudio, warmAnswerModel } from "./ai.js";
@@ -44,6 +44,7 @@ let lastPong = 0;
 let active = false;
 let connectionGeneration = 0;
 let voiceprint: Voiceprint | undefined;
+let speakerAudio: SpeakerAudio | undefined;
 let workSource: {
   index: WorkIndex;
   status: WorkIndexStatus;
@@ -95,6 +96,7 @@ const settingsPath = () =>
   path.join(app.getPath("userData"), "credentials.enc");
 const envPath = () => path.join(app.getPath("userData"), ".env");
 const voiceprintPath = () => path.join(app.getPath("userData"), "voiceprint.enc");
+const speakerModelPath = () => path.join(app.getPath("userData"), "speaker-models");
 const workSourcePath = () => path.join(app.getPath("userData"), "work-source.json");
 async function ensureEnvFile() {
   if (existsSync(envPath())) return;
@@ -298,6 +300,7 @@ function stopSocket() {
   clearInterval(heartbeat);
   const old = socket;
   socket = undefined;
+  speakerAudio = undefined;
   old?.terminate();
   if (trialLease) {
     const elapsed = (Date.now() - trialStartedAt) / 1000;
@@ -347,6 +350,39 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
   const turns = new SonioxTurns();
   const id = randomUUID();
   const timestamp = Date.now();
+  const enrolled = voiceprint;
+  const audio = enrolled ? new SpeakerAudio(sampleRate) : undefined;
+  speakerAudio = audio;
+  const pendingSpeakers = new Set<string>();
+  const matchedSpeakers = new Set<string>();
+  let checkingSpeakers = false;
+  let speakerModelFailed = false;
+  const speakerKey = (speaker: string) => `${id}:${speaker}`;
+  async function identifySpeakers() {
+    if (!enrolled || !audio || checkingSpeakers || speakerModelFailed) return;
+    checkingSpeakers = true;
+    try {
+      for (const speaker of pendingSpeakers) {
+        pendingSpeakers.delete(speaker);
+        if (socket !== ws) break;
+        if (matchedSpeakers.has(speaker)) continue;
+        const samples = audio.sample(speaker);
+        if (!samples) continue;
+        const embed = await prepareSpeakerModel(speakerModelPath());
+        if (socket !== ws) break;
+        const similarity = cosine(enrolled.embedding, await embed(samples));
+        if (socket === ws && similarity >= 0.72) {
+          matchedSpeakers.add(speaker);
+          emit({ type: "speaker-match", speakerKey: speakerKey(speaker) });
+        }
+      }
+    } catch {
+      speakerModelFailed = true;
+      if (socket === ws) emit({ type: "speaker-error" });
+    } finally {
+      checkingSpeakers = false;
+    }
+  }
   return new Promise<void>((resolve, reject) => {
     let opened = false;
     ws.on("open", () => {
@@ -393,9 +429,16 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
         const turnId = `${id}-${turn.id}`;
         const time = turn.startMs === undefined ? Date.now() : timestamp + turn.startMs;
         emit({ ...turn, type: "turn", id: turnId, timestamp: time,
+          speakerKey: turn.speaker ? speakerKey(turn.speaker) : undefined,
           targetLanguage: mode === "bilingual" ? (turn.sourceLanguage === "zh" ? "ko" : turn.sourceLanguage === "ko" ? "zh" : undefined) : mode,
         });
+        if (audio && turn.speaker && turn.speakerStartMs !== undefined && turn.speakerEndMs !== undefined &&
+          !matchedSpeakers.has(turn.speaker) && !speakerModelFailed) {
+          audio.remember(turn.speaker, { id: turn.id, startMs: turn.speakerStartMs, endMs: turn.speakerEndMs });
+          pendingSpeakers.add(turn.speaker);
+        }
       }
+      if (pendingSpeakers.size) void identifySpeakers();
     });
     ws.on("unexpected-response", (_request, response) => {
       const message = serviceError(response.statusCode ?? 500, "Soniox");
@@ -440,7 +483,7 @@ void app.whenReady().then(async () => {
   try {
     if (safeStorage.isEncryptionAvailable()) {
       const parsed = JSON.parse(safeStorage.decryptString(await readFile(voiceprintPath()))) as Voiceprint;
-      if (parsed.version === 1 && parsed.embedding?.length === 512) voiceprint = parsed;
+      if (parsed.version === 1 && parsed.embedding?.length === 512 && parsed.embedding.every(Number.isFinite)) voiceprint = parsed;
     }
   } catch {
     /* Voiceprint has not been enrolled, or cannot be decrypted on this Mac. */
@@ -615,8 +658,7 @@ void app.whenReady().then(async () => {
       samples.some((sample) => !(sample instanceof ArrayBuffer) || sample.byteLength < 64000 || sample.byteLength > 4 * 1024 * 1024) ||
       !Number.isInteger(sampleRate) || (sampleRate as number) < 8000 || (sampleRate as number) > 192000)
       throw new Error("声纹录音格式无效。");
-    const next = await createVoiceprint(samples, sampleRate as number,
-      path.join(app.getPath("userData"), "speaker-models"));
+    const next = await createVoiceprint(samples, sampleRate as number, speakerModelPath());
     await writeFile(voiceprintPath(), safeStorage.encryptString(JSON.stringify(next)), { mode: 0o600 });
     voiceprint = next;
     return status();
@@ -685,7 +727,7 @@ void app.whenReady().then(async () => {
       !active ||
       socket?.readyState !== WebSocket.OPEN ||
       !(frame instanceof ArrayBuffer) ||
-      frame.byteLength > 65536
+      frame.byteLength > 65536 || frame.byteLength % 2 !== 0
     )
       return;
     if (socket.bufferedAmount > 256000) {
@@ -693,6 +735,7 @@ void app.whenReady().then(async () => {
       return;
     }
     socket.send(Buffer.from(frame));
+    speakerAudio?.append(frame);
   });
   window.on("closed", () => {
     stopSocket();

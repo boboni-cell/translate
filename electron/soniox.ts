@@ -1,6 +1,7 @@
 export interface SonioxResponse {
   error_code?: number;
-  tokens?: { text: string; is_final: boolean; translation_status?: string; language?: string; source_language?: string; start_ms?: number }[];
+  tokens?: { text: string; is_final: boolean; translation_status?: string; language?: string; source_language?: string;
+    speaker?: string; start_ms?: number; end_ms?: number }[];
 }
 export function sonioxContext(role: string, terms: string) {
   return {
@@ -13,7 +14,7 @@ export function sonioxConfig(sampleRate: number, mode: "bilingual" | "zh" | "ko"
   return {
     model: "stt-rt-v5", audio_format: "s16le", sample_rate: sampleRate,
     num_channels: 1, ...(mode === "bilingual" ? { language_hints: ["ko", "zh"] } : {}),
-    enable_language_identification: true, enable_endpoint_detection: true,
+    enable_language_identification: true, enable_endpoint_detection: true, enable_speaker_diarization: true,
     translation: mode === "bilingual"
       ? { type: "two_way", language_a: "ko", language_b: "zh" }
       : { type: "one_way", target_language: mode },
@@ -22,8 +23,9 @@ export function sonioxConfig(sampleRate: number, mode: "bilingual" | "zh" | "ko"
 
 type SpeechTurn = {
   id: number; original: string; translation: string; final: boolean; sourceLanguage?: string; startMs?: number;
+  speaker?: string; speakerStartMs?: number; speakerEndMs?: number;
 };
-type PendingTurn = SpeechTurn & { spoken: string; translated: string; languages: Set<string>; pendingTranslation: boolean };
+type PendingTurn = SpeechTurn & { spoken: string; translated: string; languages: Set<string>; pendingTranslation: boolean; mixed?: boolean };
 
 export class SonioxTurns {
   private current = this.newTurn(0);
@@ -38,36 +40,42 @@ export class SonioxTurns {
     const changed = new Set<PendingTurn>();
     const spokenChanged = new Set<PendingTurn>();
     const translatedChanged = new Set<PendingTurn>();
-    const provisional = new Map<PendingTurn, { original: string; translation: string }>();
+    const provisional = new Map<PendingTurn, { original: string; translation: string; mixed?: boolean }>();
     const draft = (row: PendingTurn) => {
       let value = provisional.get(row);
       if (!value) provisional.set(row, value = { original: "", translation: "" });
       return value;
     };
+    const finish = (row: PendingTurn) => {
+      row.final = true;
+      draft(row).original = "";
+      draft(row).mixed = false;
+      changed.add(row);
+      spokenChanged.add(row);
+      this.recent.push(row);
+      if (this.recent.length > 8) this.recent.shift();
+      this.current = this.newTurn(row.id + 1);
+    };
     let translationRow: PendingTurn | undefined;
     for (const token of response.tokens ?? []) {
-      const row = this.current;
+      let row = this.current;
       const translated = token.translation_status === "translation";
       if (token.text === "<end>" || token.text === "<fin>") {
         if (translated || !token.is_final) continue;
         if (!row.spoken.trim() && !row.original) continue;
-        row.final = true;
-        draft(row).original = "";
-        changed.add(row);
-        spokenChanged.add(row);
-        this.recent.push(row);
-        if (this.recent.length > 8) this.recent.shift();
-        this.current = this.newTurn(row.id + 1);
+        finish(row);
         translationRow = undefined;
         continue;
       }
       if (translated) {
         const source = token.source_language;
-        const matches = (item: PendingTurn) => !source || !item.languages.size || item.languages.has(source);
+        const matches = (item: PendingTurn) =>
+          (!source || !item.languages.size || item.languages.has(source)) &&
+          (!token.speaker || !item.speaker || token.speaker === item.speaker);
         // A trailing translation can arrive after the speech endpoint in another packet.
         const target = translationRow && matches(translationRow) ? translationRow :
           this.recent.find((item) => matches(item) && (item.pendingTranslation || !item.translated.trim())) ??
-          (row.spoken || row.original || draft(row).original ? row : [...this.recent].reverse().find(matches));
+          (matches(row) && (row.spoken || row.original || draft(row).original) ? row : [...this.recent].reverse().find(matches));
         if (!target) continue;
         translationRow = target;
         if (token.is_final) {
@@ -81,9 +89,27 @@ export class SonioxTurns {
         translatedChanged.add(target);
       } else {
         translationRow = undefined;
+        if (row.speaker && token.speaker && row.speaker !== token.speaker) {
+          if (!token.is_final) {
+            draft(row).original += token.text;
+            draft(row).mixed = true;
+            changed.add(row);
+            spokenChanged.add(row);
+            continue;
+          }
+          finish(row);
+          row = this.current;
+        }
         if (row.startMs === undefined && token.start_ms !== undefined) row.startMs = token.start_ms;
         if (token.language) row.languages.add(token.language);
-        if (token.is_final) row.spoken += token.text;
+        if (token.is_final) {
+          row.spoken += token.text;
+          row.speaker ??= token.speaker;
+          if (token.speaker && token.start_ms !== undefined && token.end_ms !== undefined && token.end_ms > token.start_ms) {
+            row.speakerStartMs ??= token.start_ms;
+            row.speakerEndMs = Math.max(row.speakerEndMs ?? 0, token.end_ms);
+          }
+        }
         else draft(row).original += token.text;
         changed.add(row);
         spokenChanged.add(row);
@@ -91,11 +117,15 @@ export class SonioxTurns {
     }
     return [...changed].sort((a, b) => a.id - b.id).map((row) => {
       const next = draft(row);
-      if (spokenChanged.has(row)) row.original = (row.spoken + next.original).trim();
+      if (spokenChanged.has(row)) {
+        row.original = (row.spoken + next.original).trim();
+        row.mixed = next.mixed;
+      }
       if (translatedChanged.has(row)) row.translation = (row.translated + next.translation).trim();
       row.sourceLanguage = row.languages.size === 1 ? row.languages.values().next().value : undefined;
-      const { id, original, translation, final, sourceLanguage, startMs } = row;
-      return { id, original, translation, final, sourceLanguage, startMs };
+      const { id, original, translation, final, sourceLanguage, startMs, speaker, speakerStartMs, speakerEndMs } = row;
+      return { id, original, translation, final, sourceLanguage, startMs, speaker: row.mixed ? undefined : speaker,
+        speakerStartMs, speakerEndMs };
     });
   }
 }
