@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { requestAIText } from "./ai.js";
 import type {
+  AutoVerifyGateRequest,
+  AutoVerifyGateResponse,
   Settings,
   VerifyCardResult,
   VerifyCategory,
+  VerifyDepth,
   VerifyFollowUpRequest,
   VerifyFollowUpResponse,
   VerifyPriceInfo,
@@ -112,7 +115,10 @@ export function isOfficialSource(rawUrl: string): boolean {
 }
 
 export function extractJsonObject<T = Record<string, unknown>>(raw: string): T | undefined {
-  const cleaned = raw.replace(/^\s*```(?:json)?\s*|\s*```\s*$/gi, "").trim();
+  const cleaned = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/^\s*```(?:json)?\s*|\s*```\s*$/gi, "")
+    .trim();
   try {
     const parsed = JSON.parse(cleaned) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as T;
@@ -147,6 +153,27 @@ export function extractJsonObject<T = Record<string, unknown>>(raw: string): T |
     }
   }
   return undefined;
+}
+
+/**
+ * Ensures web queries ONLY send minimal, anonymized keywords — never file paths, emails,
+ * phone numbers, full meeting sentences, or folder contents.
+ */
+export function sanitizeSearchQuery(raw: string): string {
+  const siteMatch = raw.match(/\bsite:[a-z0-9.-]+\b/i)?.[0] ?? "";
+  const cleaned = raw
+    .replace(/\bsite:[a-z0-9.-]+\b/gi, " ")
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, " ")
+    .replace(/(?:\/Users\/|\/Volumes\/|[A-Za-z]:\\)\S+/g, " ")
+    .replace(/\b(?:\+?\d[\d\s-]{7,}\d)\b/g, " ")
+    .replace(/["'“”‘’《》【】\[\]()（）{}<>]/g, " ")
+    .replace(/[，。！？、；：,.!?;:]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const tokens = cleaned.split(" ").filter(Boolean).slice(0, 8);
+  const base = tokens.join(" ").slice(0, 72).trim();
+  return siteMatch ? `${base} ${siteMatch}`.trim() : base;
 }
 
 function normalizeUrl(raw: string): string | undefined {
@@ -227,7 +254,13 @@ export function parseDuckDuckGoHtml(html: string, limit = 6): VerifySource[] {
   return results;
 }
 
-async function searchWithTavily(query: string, apiKey: string, limit: number, signal?: AbortSignal): Promise<VerifySource[]> {
+async function searchWithTavily(
+  query: string,
+  apiKey: string,
+  limit: number,
+  searchDepth: "basic" | "advanced" = "basic",
+  signal?: AbortSignal,
+): Promise<VerifySource[]> {
   const response = await fetch("https://api.tavily.com/search", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -236,8 +269,9 @@ async function searchWithTavily(query: string, apiKey: string, limit: number, si
       api_key: apiKey,
       query,
       max_results: limit,
-      search_depth: "basic",
+      search_depth: searchDepth,
       include_answer: false,
+      include_raw_content: false,
     }),
   });
   if (!response.ok) throw new Error(`Tavily 搜索失败（${response.status}）`);
@@ -250,7 +284,7 @@ async function searchWithTavily(query: string, apiKey: string, limit: number, si
       title: (item.title ?? url).trim().slice(0, 180),
       url,
       domain: extractDomain(url),
-      snippet: (item.content ?? "").trim().slice(0, 500),
+      snippet: (item.content ?? "").trim().slice(0, 520),
       official: isOfficialSource(url),
       fetchedAt: now,
     }];
@@ -342,19 +376,22 @@ async function searchWikipedia(query: string, lang: "zh" | "ko" | "en", limit: n
 }
 
 export async function searchWeb(
-  query: string,
+  rawQuery: string,
   settings: Pick<Settings, "searchProvider" | "searchApiKey">,
-  options: { limit?: number; category?: VerifyCategory; signal?: AbortSignal } = {},
+  options: { limit?: number; category?: VerifyCategory; depth?: VerifyDepth; signal?: AbortSignal } = {},
 ): Promise<VerifySource[]> {
+  const query = sanitizeSearchQuery(rawQuery);
+  if (!query) return [];
   const limit = options.limit ?? 5;
+  const tavilyDepth = options.depth === "strong" ? "advanced" : "basic";
   const deadline = AbortSignal.timeout(15_000);
   const signal = options.signal ? AbortSignal.any([deadline, options.signal]) : deadline;
   const provider = settings.searchProvider ?? "auto";
-  const key = settings.searchApiKey?.trim() ?? "";
+  const key = (settings.searchApiKey?.trim() || process.env.TAVILY_API_KEY?.trim() || "");
 
   if (key) {
     if (provider === "tavily" || (provider === "auto" && key.startsWith("tvly-"))) {
-      return searchWithTavily(query, key, limit, signal);
+      return searchWithTavily(query, key, limit, tavilyDepth, signal);
     }
     if (provider === "brave") {
       return searchWithBrave(query, key, limit, signal);
@@ -363,7 +400,7 @@ export async function searchWeb(
       return searchWithSerper(query, key, limit, signal);
     }
     if (provider === "auto") {
-      try { return await searchWithTavily(query, key, limit, signal); } catch { /* fallback */ }
+      try { return await searchWithTavily(query, key, limit, tavilyDepth, signal); } catch { /* fallback */ }
     }
   }
 
@@ -397,6 +434,7 @@ export function buildCardTags(
   status: VerifyStatus,
   sources: VerifySource[],
   priceInfo?: VerifyPriceInfo,
+  options: { depth?: VerifyDepth; autoTriggered?: boolean } = {},
 ): string[] {
   const categoryLabel: Record<VerifyCategory, string> = {
     policy: "政策",
@@ -414,6 +452,10 @@ export function buildCardTags(
   if (category === "price" && priceInfo?.verbalMention && status !== "verified") {
     tags.push("口头估价");
   }
+  if (options.depth === "weak") tags.push("弱档");
+  else if (options.depth === "medium") tags.push("中档");
+  else if (options.depth === "strong") tags.push("强档");
+  if (options.autoTriggered) tags.push("自动查证");
   return tags;
 }
 
@@ -454,47 +496,210 @@ export function applyPolicyAndPriceGuardrails(input: {
   return { status, sources, priceInfo };
 }
 
+function charBigrams(text: string): Set<string> {
+  const clean = text.normalize("NFKC").toLowerCase().replace(/[^\p{Script=Han}\p{Script=Hangul}a-z0-9]/gu, "");
+  const set = new Set<string>();
+  const chars = [...clean];
+  if (chars.length === 1) set.add(chars[0]);
+  for (let i = 1; i < chars.length; i++) set.add(chars[i - 1] + chars[i]);
+  return set;
+}
+
+export function textSimilarity(a: string, b: string): number {
+  const setA = charBigrams(a);
+  const setB = charBigrams(b);
+  if (!setA.size || !setB.size) return 0;
+  let inter = 0;
+  for (const item of setA) if (setB.has(item)) inter++;
+  return inter / (setA.size + setB.size - inter);
+}
+
+const SMALL_TALK_PATTERNS = [
+  /^(안녕하세요|반갑습니다|감사합니다|고맙습니다|네|예|알겠습니다|맞아요|맞습니다|좋습니다|잠시만요|들리시나요|잘 들립니다|화면 보이시나요|수고하셨습니다)[.!?~…\s]*$/i,
+  /^(你好|您好|早上好|下午好|晚上好|谢谢|多谢|好的|收到|明白|知道了|没问题|可以的|等一下|稍等|能听见吗|听得见吗|看得到画面吗|辛苦了)[。！？~…\s]*$/i,
+  /^(hello|hi|hey|thanks|thank you|okay|ok|got it|sounds good|can you hear me|one moment)[.!?~\s]*$/i,
+];
+
+/**
+ * Stage A zero-cost local gatekeeper: filters out greetings, short filler, and duplicate topics
+ * before making any AI classification call.
+ */
+export function prefilterAutoVerify(original: string, checkedTopics: string[] = []): { pass: boolean; reason: string } {
+  const trimmed = original.trim();
+  const cjkOrHangulCount = (trimmed.match(/[\p{Script=Han}\p{Script=Hangul}]/gu) ?? []).length;
+  if (cjkOrHangulCount < 6 && trimmed.length < 18) {
+    return { pass: false, reason: "短句或语气词，跳过自动查证" };
+  }
+  if (SMALL_TALK_PATTERNS.some((regex) => regex.test(trimmed))) {
+    return { pass: false, reason: "寒暄或设备确认，跳过自动查证" };
+  }
+  for (const prev of checkedTopics) {
+    if (textSimilarity(trimmed, prev) >= 0.56) {
+      return { pass: false, reason: "与本场已查证议题重复，不重复搜索" };
+    }
+  }
+  return { pass: true, reason: "通过本地初筛" };
+}
+
+/**
+ * Stage B lightweight non-reasoning gatekeeper:
+ * Checks relevance against the project folder's pre-filled meeting brief, rejects small talk
+ * & internal scheduling chatter, and produces minimal anonymized search keywords.
+ */
+export async function gateAutoVerification(
+  req: AutoVerifyGateRequest,
+  settings: Settings,
+  signal?: AbortSignal,
+): Promise<AutoVerifyGateResponse> {
+  const local = prefilterAutoVerify(req.original, req.checkedTopics);
+  if (!local.pass) {
+    return { shouldVerify: false, reason: local.reason };
+  }
+  if (!req.brief.topic.trim() && !req.brief.focusPoints.length) {
+    return { shouldVerify: false, reason: "未设置会议主题与重点" };
+  }
+
+  const prompt = `你是会议自动查证的轻量闸门（Gatekeeper）。判断最新这句发言是否需要联网查证外部政策、市场价格或客观专业事实。
+严格过滤规则：
+1. 只有同时满足以下全部条件才设 shouldVerify=true：
+   - 与本次会议主题或关注重点直接相关；
+   - 包含需要外部核实的【政策/法规/平台规则】、【报价/税率/市场收费】或【客观专业知识/标准】主张或疑问；
+   - 不在「本场已查证过的问题」列表中（同义重复一律设为 false）。
+2. 以下情况一律设 shouldVerify=false：
+   - 寒暄、客套、设备测试、纯内部排期协调（如“下周三交初稿”“发群里看看”）、纯主观感受；
+   - 不需要外部公开依据就能判断的内部琐事。
+3. 若 shouldVerify=true，给出 category（"policy"|"price"|"knowledge"）、简短议题键 topicKey（12字内），以及 1-2 条极简脱敏搜索关键词 queries（严禁包含人名、公司内部代号或整句原话）。
+
+只返回 JSON：
+{"shouldVerify":false,"reason":"原因","category":"policy","topicKey":"","queries":[]}
+
+会议主题：${req.brief.topic}
+关注重点：${req.brief.focusPoints.join("、") || "无"}
+本场已查证过的问题：${req.checkedTopics.slice(-20).join("；") || "暂无"}
+最新发言：${req.original}
+${req.translation ? `译文：${req.translation}` : ""}
+${req.recentContext ? `紧邻上一句（仅用于指代消歧）：${req.recentContext.slice(-240)}` : ""}`;
+
+  try {
+    const raw = await requestAIText(prompt, settings, "只返回合法 JSON。默认关闭推理解释。", signal, { disableReasoning: true });
+    const parsed = extractJsonObject<{
+      shouldVerify?: boolean;
+      reason?: string;
+      category?: string;
+      topicKey?: string;
+      queries?: unknown;
+    }>(raw);
+    if (!parsed?.shouldVerify) {
+      return { shouldVerify: false, reason: parsed?.reason?.trim() || "与查证重点无关或无需联网核实" };
+    }
+    const topicKey = (parsed.topicKey ?? "").trim().slice(0, 40);
+    if (topicKey && req.checkedTopics.some((prev) => textSimilarity(topicKey, prev) >= 0.6)) {
+      return { shouldVerify: false, reason: "议题已查证过" };
+    }
+    const category: VerifyCategory =
+      parsed.category === "policy" || parsed.category === "price" || parsed.category === "knowledge"
+        ? parsed.category
+        : "knowledge";
+    const queries = Array.isArray(parsed.queries)
+      ? parsed.queries
+          .filter((q): q is string => typeof q === "string")
+          .map(sanitizeSearchQuery)
+          .filter(Boolean)
+          .slice(0, 2)
+      : [];
+    return {
+      shouldVerify: true,
+      reason: parsed.reason?.trim() || "命中会议主题关键事实核查",
+      category,
+      topicKey: topicKey || req.original.slice(0, 24),
+      queries,
+    };
+  } catch {
+    return { shouldVerify: false, reason: "自动闸门暂不可用" };
+  }
+}
+
 type PlanResult = {
   category: VerifyCategory;
   queries: string[];
+  exceptionQuery?: string;
   jurisdiction?: "kr" | "cn" | "global";
   verbalPrice?: string;
 };
 
-async function planVerification(request: VerifyRequest, settings: Settings, signal?: AbortSignal): Promise<PlanResult> {
-  const fallbackQuery = (request.original || request.translation || "").trim().slice(0, 80);
+async function planVerification(request: VerifyRequest, depth: VerifyDepth, settings: Settings, signal?: AbortSignal): Promise<PlanResult> {
+  const fallbackQuery = sanitizeSearchQuery(request.original || request.translation || "").slice(0, 72);
+  if (request.preplannedCategory && request.preplannedQueries?.length && depth === "weak") {
+    return {
+      category: request.preplannedCategory,
+      queries: request.preplannedQueries.map(sanitizeSearchQuery).filter(Boolean).slice(0, 1),
+      jurisdiction: /\p{Script=Hangul}/u.test(request.original + (request.translation ?? "")) ? "kr" : "global",
+    };
+  }
+
+  const maxQueries = depth === "weak" ? 1 : 2;
+  const briefHint = request.meetingBrief?.topic
+    ? `会议主题背景（仅供消歧，禁止大段放进搜索词）：${request.meetingBrief.topic}（重点：${request.meetingBrief.focusPoints.join("、")}）`
+    : "";
+
   const prompt = `你是一个会议查证路由助手。分析下面这句会议字幕，只输出 JSON，不要输出多余文字。
 规则：
 1. category 只能是 "policy"（法律法规/政府政策/监管规定/平台规则/税务合规）、"price"（报价/费用/费率/市场价/收费标准）、"knowledge"（专业概念/术语/技术常识/科普事实）或 "other"。
-2. queries 给出 1 到 2 个简短精准的网页搜索关键词（仅含必要主题词，绝对不要包含参会人姓名、公司机密或整段对话）。如果涉及韩国政策或市场，至少包含一条韩语搜索词；如果涉及中国政策，包含中文搜索词。
-3. 如果原句里提到口头价格或估价，填入 verbalPrice，否则留空字符串。
-4. jurisdiction 填 "kr"、"cn" 或 "global"。
+2. queries 给出 ${maxQueries} 个简短精准的网页搜索关键词（仅含必要主题词，绝对不要包含参会人姓名、公司机密、文件路径或整段对话）。${depth !== "weak" ? "中/强档需给出互补交叉核对词（涉及韩国政策或市场至少含一条韩语词）。" : "弱档只给最核心的 1 条关键词。"}
+${depth === "strong" ? '3. exceptionQuery 额外给出 1 条专门核查「例外条款、适用范围、最新生效/修订日期」的搜索词（韩国议题用韩语加 예외 적용범위 시행일，中国议题加 例外 适用范围 生效日期）。' : ""}
+4. 如果原句里提到口头价格或估价，填入 verbalPrice，否则留空字符串。
+5. jurisdiction 填 "kr"、"cn" 或 "global"。
 
 只返回如下 JSON：
-{"category":"policy|price|knowledge|other","queries":["关键词1"],"jurisdiction":"kr|cn|global","verbalPrice":""}
+{"category":"policy|price|knowledge|other","queries":["关键词1"],"exceptionQuery":"","jurisdiction":"kr|cn|global","verbalPrice":""}
 
+${briefHint}
 触发原句：${request.original}
 ${request.translation ? `对应译文：${request.translation}` : ""}
-${request.recentContext ? `紧邻上下文（仅供消歧，禁止原样放进搜索词）：\n${request.recentContext.slice(-600)}` : ""}`;
+${request.recentContext ? `紧邻上下文（仅供消歧，禁止原样放进搜索词）：\n${request.recentContext.slice(-500)}` : ""}`;
 
   try {
-    const raw = await requestAIText(prompt, settings, "只返回合法 JSON。不要解释，不要使用推理过程。", signal);
-    const parsed = extractJsonObject<{ category?: string; queries?: unknown; jurisdiction?: string; verbalPrice?: string }>(raw);
+    const raw = await requestAIText(prompt, settings, "只返回合法 JSON。不要解释，不要使用推理过程。", signal, { disableReasoning: true });
+    const parsed = extractJsonObject<{
+      category?: string;
+      queries?: unknown;
+      exceptionQuery?: string;
+      jurisdiction?: string;
+      verbalPrice?: string;
+    }>(raw);
     const category: VerifyCategory =
-      parsed?.category === "policy" || parsed?.category === "price" || parsed?.category === "knowledge" || parsed?.category === "other"
+      request.preplannedCategory ??
+      (parsed?.category === "policy" || parsed?.category === "price" || parsed?.category === "knowledge" || parsed?.category === "other"
         ? parsed.category
-        : "knowledge";
-    const queries = Array.isArray(parsed?.queries)
-      ? parsed.queries.filter((q): q is string => typeof q === "string" && q.trim().length > 0).map((q) => q.trim().slice(0, 100)).slice(0, 2)
+        : "knowledge");
+    const rawQueries = Array.isArray(parsed?.queries)
+      ? parsed.queries.filter((q): q is string => typeof q === "string").map(sanitizeSearchQuery).filter(Boolean)
       : [];
+    const mergedQueries = [...new Set([...(request.preplannedQueries?.map(sanitizeSearchQuery).filter(Boolean) ?? []), ...rawQueries])].slice(0, maxQueries);
+    const jurisdiction: "kr" | "cn" | "global" =
+      parsed?.jurisdiction === "kr" || parsed?.jurisdiction === "cn" ? parsed.jurisdiction : "global";
+    let exceptionQuery = depth === "strong" && typeof parsed?.exceptionQuery === "string"
+      ? sanitizeSearchQuery(parsed.exceptionQuery)
+      : undefined;
+    if (depth === "strong" && !exceptionQuery && (mergedQueries[0] || fallbackQuery)) {
+      const seed = mergedQueries[0] || fallbackQuery;
+      exceptionQuery = sanitizeSearchQuery(
+        jurisdiction === "kr"
+          ? `${seed} 예외 적용범위 시행일`
+          : jurisdiction === "cn"
+            ? `${seed} 例外 适用范围 生效日期`
+            : `${seed} exceptions scope effective date`,
+      );
+    }
     return {
       category,
-      queries: queries.length ? queries : [fallbackQuery],
-      jurisdiction: parsed?.jurisdiction === "kr" || parsed?.jurisdiction === "cn" ? parsed.jurisdiction : "global",
+      queries: mergedQueries.length ? mergedQueries : [fallbackQuery],
+      exceptionQuery,
+      jurisdiction,
       verbalPrice: typeof parsed?.verbalPrice === "string" && parsed.verbalPrice.trim() ? parsed.verbalPrice.trim() : undefined,
     };
   } catch {
-    return { category: "knowledge", queries: [fallbackQuery], jurisdiction: "global" };
+    return { category: request.preplannedCategory ?? "knowledge", queries: [fallbackQuery], jurisdiction: "global" };
   }
 }
 
@@ -507,46 +712,82 @@ export async function verifyUtterance(
   } = {},
 ): Promise<VerifyCardResult> {
   const signal = options.signal;
-  const ourRole = (request.ourRole ?? settings.ourRole ?? settings.role ?? "").trim();
-  const plan = await planVerification(request, settings, signal);
-  const runSearch = options.search ?? ((query: string, category: VerifyCategory, sig?: AbortSignal) =>
-    searchWeb(query, settings, { limit: 5, category, signal: sig }));
+  const depth: VerifyDepth = request.depth ?? settings.verifyDepth ?? "medium";
+  const briefStance = [
+    request.meetingBrief?.ourEntity && `我方身份：${request.meetingBrief.ourEntity}`,
+    request.meetingBrief?.ourBoundary && `职责边界：${request.meetingBrief.ourBoundary}`,
+  ].filter(Boolean).join("；");
+  const ourRole = (briefStance || request.ourRole || settings.ourRole || settings.role || "").trim();
+  const speakerStatus = request.speakerStatus?.trim() || undefined;
 
-  const usedQueries = [...plan.queries];
+  const plan = await planVerification(request, depth, settings, signal);
+  const perQueryLimit = depth === "weak" ? 3 : depth === "strong" ? 6 : 5;
+  const runSearch = options.search ?? ((query: string, category: VerifyCategory, sig?: AbortSignal) =>
+    searchWeb(query, settings, { limit: perQueryLimit, category, depth, signal: sig }));
+
+  const queriesToRun = depth === "weak" ? plan.queries.slice(0, 1) : [...plan.queries];
+  if (depth === "strong" && plan.exceptionQuery && !queriesToRun.includes(plan.exceptionQuery)) {
+    queriesToRun.push(plan.exceptionQuery);
+  }
+
+  const usedQueries: string[] = [];
   let collected: VerifySource[] = [];
-  for (const query of plan.queries) {
-    const found = await runSearch(query, plan.category, signal).catch(() => []);
+  for (const query of queriesToRun) {
+    const cleanQ = sanitizeSearchQuery(query);
+    if (!cleanQ) continue;
+    usedQueries.push(cleanQ);
+    const found = await runSearch(cleanQ, plan.category, signal).catch(() => []);
     collected.push(...found);
+    // Weak tier fast-exit: as soon as 1 authoritative source is found, stop searching immediately.
+    if (depth === "weak" && (plan.category === "policy" ? collected.some((s) => s.official) : collected.length > 0)) {
+      break;
+    }
   }
   collected = dedupeSources(collected);
 
   // If policy query returned no official source yet, run one targeted official-domain query.
-  if (plan.category === "policy" && !collected.some((s) => s.official) && plan.queries[0]) {
-    const siteHint = plan.jurisdiction === "kr"
-      ? `${plan.queries[0]} site:go.kr`
-      : plan.jurisdiction === "cn"
-        ? `${plan.queries[0]} site:gov.cn`
-        : `${plan.queries[0]} official policy`;
+  if (plan.category === "policy" && !collected.some((s) => s.official) && usedQueries[0]) {
+    const siteHint = sanitizeSearchQuery(
+      plan.jurisdiction === "kr"
+        ? `${usedQueries[0]} site:go.kr`
+        : plan.jurisdiction === "cn"
+          ? `${usedQueries[0]} site:gov.cn`
+          : `${usedQueries[0]} official policy`,
+    );
     usedQueries.push(siteHint);
     const officialPass = await runSearch(siteHint, "policy", signal).catch(() => []);
     collected = dedupeSources([...collected, ...officialPass]);
   }
 
+  const maxCandidateCount = depth === "weak" ? 2 : depth === "strong" ? 7 : 5;
   const candidateSources = plan.category === "policy"
-    ? collected.filter((s) => s.official).slice(0, 5)
-    : collected.slice(0, 5);
+    ? collected.filter((s) => s.official).slice(0, maxCandidateCount)
+    : collected.slice(0, maxCandidateCount);
 
   const sourceBlock = candidateSources.length
-    ? candidateSources.map((s, idx) => `[${idx}] (${s.official ? "官方" : "一般来源"}) ${s.title}\nURL: ${s.url}\n摘录: ${s.snippet || "无摘录"}`).join("\n\n")
+    ? candidateSources.map((s, idx) => `[${idx}] (${s.official ? "官方" : "一般来源"} · ${s.domain}) ${s.title}\nURL: ${s.url}\n摘录: ${s.snippet || "无摘录"}`).join("\n\n")
     : "（未检索到符合要求的可验证外部来源）";
 
+  const depthInstruction = depth === "weak"
+    ? "当前为【弱档 · 快速单源出卡】：依据最相关的 1 份权威来源快速给出核心结论与应对建议，保持精炼。"
+    : depth === "strong"
+      ? "当前为【强档 · 深查例外与时效】：除交叉核对外，必须重点核查并填写 exceptionsZh / exceptionsKo（例外条款、豁免或限制条件）、scope（适用范围/对象）以及 effectiveDate（生效或最新修订日期；若来源未注明则明确写“来源未注明具体生效日”）。"
+      : "当前为【中档 · 多源交叉核对】：对比多份独立来源的一致性；若不同来源的数字、门槛或口径不一致，status 必须设为 \"conflict\" 并在结论中点明差异。";
+
+  const speakerInstruction = !speakerStatus || speakerStatus.includes("未确认")
+    ? "本句声纹发言归属为「未确认」：不要猜测这句话是谁说的，但【对我方影响】和【建议应对】必须严格站在已确认的【我方身份与职责边界】立场给出。"
+    : `本句发言归属已识别为「${speakerStatus}」，请结合我方角色与职责边界给出针对性建议。`;
+
   const synthesisPrompt = `你是严谨的会议现场中韩双语查证 Bot。请严格依据提供的检索结果核对触发原句，并只返回 JSON。
+查证档位要求：${depthInstruction}
+发言归属说明：${speakerInstruction}
+
 硬性规则（必须遵守）：
 1. 绝不编造任何 URL、法律条文、价格或生效日期。只能引用下方带编号的来源索引（usedSourceIndexes）。
 2. 政策类（category="policy"）：只能使用政府、监管机构或平台官方来源。如果下方没有任何官方来源，status 必须为 "unverified"，conclusionZh/conclusionKo 必须明确说明「未查到官方依据，暂标为未核实」，绝对不能写成「不允许」「禁止」或「违法」！
 3. 价格类（category="price"）：必须给出 priceInfo（amount 金额、currency 币种、region 地区、spec 规格、date 日期、taxCondition 税费条件、verbalMention 会中口头提及）。严禁把会上口头估价当成已核实事实；缺少任何条件或无外部报价来源时，status 必须为 "needs_confirm" 或 "unverified"。
 4. 知识/科普类（category="knowledge"）：可使用可靠公开来源；若无检索结果则标 "unverified" 并说明需要进一步确认。
-5. 结合「我方角色与职责边界」给出简明、可落地的「对我方的影响（impactZh / impactKo）」和「建议说法或动作（adviceZh / adviceKo）」。中韩内容事实必须一致，简短清晰，每项 1-3 句。
+5. 结合「我方角色与职责边界」给出简明、可落地的「对我方的影响（impactZh / impactKo）」和「建议说法或动作（adviceZh / adviceKo）」。中韩内容事实必须一致，每项 1-3 句。
 6. 只返回如下 JSON 格式：
 {
   "status": "verified|unverified|needs_confirm|conflict",
@@ -556,6 +797,8 @@ export async function verifyUtterance(
   "impactKo": "당사에 미치는 영향 (한국어)",
   "adviceZh": "建议应对或确认问法（中文）",
   "adviceKo": "권장 대응 또는 확인 질문 (한국어)",
+  "exceptionsZh": "${depth === "strong" ? "例外条款或限制条件（中文，无明确例外写“来源未提及特殊例外”）" : ""}",
+  "exceptionsKo": "${depth === "strong" ? "예외 조항 또는 제한 조건 (한국어)" : ""}",
   "effectiveDate": "生效或更新日期（仅来源明确写明时填写，否则空字符串）",
   "scope": "适用范围或地区（仅来源明确写明时填写，否则空字符串）",
   "priceInfo": {
@@ -573,7 +816,7 @@ ${plan.verbalPrice ? `原句口头提及价格：${plan.verbalPrice}` : ""}
 检索到的来源：
 ${sourceBlock}`;
 
-  const raw = await requestAIText(synthesisPrompt, settings, "只返回合法 JSON。严禁编造事实或把未核实政策写成不允许。", signal);
+  const raw = await requestAIText(synthesisPrompt, settings, "只返回合法 JSON。严禁编造事实或把未核实政策写成不允许。", signal, { disableReasoning: true });
   const parsed = extractJsonObject<{
     status?: string;
     conclusionZh?: string;
@@ -582,6 +825,8 @@ ${sourceBlock}`;
     impactKo?: string;
     adviceZh?: string;
     adviceKo?: string;
+    exceptionsZh?: string;
+    exceptionsKo?: string;
     effectiveDate?: string;
     scope?: string;
     priceInfo?: VerifyPriceInfo;
@@ -591,7 +836,10 @@ ${sourceBlock}`;
   const chosenIndexes = Array.isArray(parsed.usedSourceIndexes)
     ? parsed.usedSourceIndexes.filter((idx): idx is number => typeof idx === "number" && Number.isInteger(idx) && !!candidateSources[idx])
     : [];
-  const chosenSources = chosenIndexes.length ? chosenIndexes.map((idx) => candidateSources[idx]) : candidateSources.slice(0, 3);
+  const defaultSliceCount = depth === "weak" ? 1 : depth === "strong" ? 5 : 3;
+  const chosenSources = chosenIndexes.length
+    ? chosenIndexes.map((idx) => candidateSources[idx]).slice(0, depth === "weak" ? 1 : 6)
+    : candidateSources.slice(0, defaultSliceCount);
 
   const normalizedPrice: VerifyPriceInfo | undefined = plan.category === "price" ? {
     amount: parsed.priceInfo?.amount?.trim() || undefined,
@@ -628,7 +876,13 @@ ${sourceBlock}`;
     triggerTranslation: request.translation,
     category: plan.category,
     status: guarded.status,
-    tags: buildCardTags(plan.category, guarded.status, guarded.sources, guarded.priceInfo),
+    depth,
+    autoTriggered: request.autoTriggered === true,
+    speakerStatus,
+    tags: buildCardTags(plan.category, guarded.status, guarded.sources, guarded.priceInfo, {
+      depth,
+      autoTriggered: request.autoTriggered,
+    }),
     searchQueries: usedQueries,
     conclusionZh,
     conclusionKo,
@@ -636,6 +890,8 @@ ${sourceBlock}`;
     impactKo: parsed.impactKo?.trim() || "당사의 계약 조건 및 역할 범위에 맞춰 추가 검토가 필요합니다.",
     adviceZh: parsed.adviceZh?.trim() || "建议当场以确认式问法核实具体依据、适用范围和最新条款，暂不贸然承诺。",
     adviceKo: parsed.adviceKo?.trim() || "구체적인 근거와 적용 범위, 최신 기준을 먼저 확인하는 질문으로 대응하시고 섣부른 확답은 피하시는 것이 좋습니다.",
+    exceptionsZh: parsed.exceptionsZh?.trim() || undefined,
+    exceptionsKo: parsed.exceptionsKo?.trim() || undefined,
     priceInfo: guarded.priceInfo,
     effectiveDate: parsed.effectiveDate?.trim() || undefined,
     scope: parsed.scope?.trim() || undefined,
@@ -657,7 +913,7 @@ export async function followUpVerification(
   const { card, question, forceSearch } = request;
   const ourRole = (request.ourRole ?? settings.ourRole ?? settings.role ?? "").trim();
   const runSearch = options.search ?? ((query: string, category: VerifyCategory, sig?: AbortSignal) =>
-    searchWeb(query, settings, { limit: 4, category, signal: sig }));
+    searchWeb(query, settings, { limit: 4, category, depth: card.depth, signal: sig }));
 
   const formatSources = (sources: VerifySource[]) =>
     sources.length
@@ -695,7 +951,7 @@ ${formatSources(card.sources)}
 
 本次追问：${question}`;
 
-    const raw = await requestAIText(firstPassPrompt, settings, "只返回合法 JSON。", signal);
+    const raw = await requestAIText(firstPassPrompt, settings, "只返回合法 JSON。", signal, { disableReasoning: true });
     const parsed = extractJsonObject<{
       needMoreSearch?: boolean;
       searchQueries?: unknown;
@@ -717,13 +973,14 @@ ${formatSources(card.sources)}
     if (Array.isArray(parsed?.searchQueries)) {
       searchQueries = parsed.searchQueries
         .filter((q): q is string => typeof q === "string" && q.trim().length > 0)
-        .map((q) => q.trim().slice(0, 100))
+        .map(sanitizeSearchQuery)
+        .filter(Boolean)
         .slice(0, 2);
     }
   }
 
   if (!searchQueries.length) {
-    searchQueries = [`${card.searchQueries[0] ?? card.triggerOriginal.slice(0, 40)} ${question.slice(0, 40)}`.trim().slice(0, 100)];
+    searchQueries = [sanitizeSearchQuery(`${card.searchQueries[0] ?? card.triggerOriginal.slice(0, 32)} ${question.slice(0, 32)}`)].filter(Boolean);
   }
 
   searchedAgain = true;
@@ -755,7 +1012,7 @@ ${formatSources(mergedSources)}
 
 本次追问：${question}`;
 
-  const rawFinal = await requestAIText(secondPassPrompt, settings, "只返回合法 JSON。", signal);
+  const rawFinal = await requestAIText(secondPassPrompt, settings, "只返回合法 JSON。", signal, { disableReasoning: true });
   const parsedFinal = extractJsonObject<{ answerZh?: string; answerKo?: string }>(rawFinal);
 
   return {

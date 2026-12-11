@@ -1,21 +1,50 @@
+import type { CustomGlossary } from "./types.js";
+
 export interface SonioxResponse {
   error_code?: number;
   tokens?: { text: string; is_final: boolean; translation_status?: string; language?: string; source_language?: string;
     speaker?: string; start_ms?: number; end_ms?: number }[];
 }
-export function sonioxContext(role: string, terms: string, mode: "bilingual" | "zh" | "ko" | "en" | "ja" = "bilingual") {
+export function sonioxContext(
+  role: string,
+  terms: string,
+  mode: "bilingual" | "zh" | "ko" | "en" | "ja" = "bilingual",
+  customGlossary?: CustomGlossary,
+) {
   const spellings = new Set<string>();
   const translations = new Map<string, string>();
+  const canTranslatePair = (target: string) => {
+    const hasKorean = /\p{Script=Hangul}/u.test(target);
+    return mode === "bilingual" || (mode === "zh" && !hasKorean) || (mode === "ko" && hasKorean);
+  };
   for (const entry of terms.split(/[\n,，]/)) {
     const parts = entry.trim().split("→").map((part) => part.trim());
     const [source, target] = parts;
     if (parts.length === 2 && source && target) {
       spellings.add(source);
       spellings.add(target);
-      const hasKorean = /\p{Script=Hangul}/u.test(target);
-      if (mode === "bilingual" || (mode === "zh" && !hasKorean) || (mode === "ko" && hasKorean))
-        translations.set(source, target);
+      if (canTranslatePair(target)) translations.set(source, target);
     } else if (entry.trim()) spellings.add(entry.trim());
+  }
+  if (customGlossary) {
+    // 1. ASR misheard-name fixes: add canonical spelling to recognition terms ONLY.
+    for (const item of customGlossary.asrFixes) {
+      if (item.correctForm.trim()) spellings.add(item.correctForm.trim());
+    }
+    // 2. Fixed translations (person / brand / term): add to both recognition and translation_terms.
+    for (const item of customGlossary.translations) {
+      const source = item.source.trim();
+      const target = item.target.trim();
+      if (source && target) {
+        spellings.add(source);
+        spellings.add(target);
+        if (canTranslatePair(target)) translations.set(source, target);
+      }
+    }
+    // 3. Slang / idioms: add term to recognition terms ONLY (never forced literal translation_terms).
+    for (const item of customGlossary.slangs) {
+      if (item.term.trim()) spellings.add(item.term.trim());
+    }
   }
   return {
     ...(role.trim() ? { general: [{ key: "topic", value: role.trim() }] } : {}),

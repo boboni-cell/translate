@@ -803,3 +803,206 @@ test("verification cards support bilingual output, timestamp jump, inline follow
   await page.getByRole("button", { name: "确认并生成会议纪要" }).click();
   await expect(page.getByRole("region", { name: "会议总结" })).toContainText("确认下季度上线计划");
 });
+
+
+test("stage 2 pre-meeting brief, auto-verify gate, depth tiers, and 3-part custom glossary work end-to-end", async ({ page }) => {
+  await page.addInitScript(() => {
+    let listener: (event: unknown) => void;
+    let savedSettings: Record<string, any> = {
+      soniox: true,
+      secureStorage: true,
+      role: "跨境品牌运营",
+      terms: "",
+      aiProvider: "compatible",
+      aiBaseUrl: "https://inference-api.nousresearch.com/v1",
+      aiModel: "upstage/solar-mini-4-5:free",
+      aiApiKey: true,
+      searchProvider: "tavily",
+      searchApiKey: true,
+      ourRole: "中方品牌方 · 不负责韩国清关",
+      verifyDepth: "medium",
+      workSource: "/mock/project-kr",
+      workIndex: { state: "ready", done: 3, total: 3, unreadable: 0 },
+      customGlossary: { asrFixes: [], translations: [], slangs: [] },
+    };
+    let currentBrief: Record<string, any> = {
+      folder: "/mock/project-kr",
+      topic: "",
+      focusPoints: [],
+      extractedTerms: [],
+      ourEntity: "",
+      ourBoundary: "",
+      confirmed: false,
+      autoVerify: false,
+      updatedAt: 0,
+    };
+    const verifyCalls: any[] = [];
+
+    Object.assign(window, {
+      testEmit: (event: unknown) => listener(event),
+      getVerifyCalls: () => verifyCalls,
+      desktop: {
+        settings: async () => savedSettings,
+        saveSettings: async (next: Record<string, any>) => {
+          savedSettings = {
+            ...savedSettings,
+            ...next,
+            soniox: true,
+            aiApiKey: true,
+            searchApiKey: true,
+          };
+          return savedSettings;
+        },
+        onEvent: (fn: typeof listener) => { listener = fn; return () => {}; },
+        listHermesProfiles: async () => [
+          {
+            id: "hermes-default-solar",
+            label: "Hermes 默认 · upstage/solar-mini-4-5:free",
+            provider: "compatible",
+            baseUrl: "https://inference-api.nousresearch.com/v1",
+            model: "upstage/solar-mini-4-5:free",
+            source: "Hermes Auth (Nous)",
+          },
+        ],
+        applyHermesProfile: async () => savedSettings,
+        getMeetingBrief: async () => currentBrief,
+        saveMeetingBrief: async (b: Record<string, any>) => {
+          currentBrief = b;
+          return currentBrief;
+        },
+        extractMeetingBrief: async () => ({
+          folder: "/mock/project-kr",
+          topic: "韩国美妆入驻与食药处通关对齐",
+          focusPoints: ["食药处标准通关预审", "Olive Young 阶梯供货价"],
+          extractedTerms: ["올리브영 → Olive Young", "Boboni"],
+          ourEntity: "中方品牌运营方",
+          ourBoundary: "负责FOB供货，不承担韩国清关与KC/食药处申报",
+          confirmed: false,
+          autoVerify: true,
+          updatedAt: Date.now(),
+        }),
+        gateAutoVerify: async (input: { original: string }) => {
+          if (input.original.includes("안녕하세요")) {
+            return { shouldVerify: false, reason: "寒暄跳过" };
+          }
+          return {
+            shouldVerify: true,
+            reason: "命中会议主题合规问题",
+            category: "policy",
+            topicKey: "化妆品小样食药处通关豁免",
+            queries: ["화장품 샘플 통관 식약처 예외"],
+          };
+        },
+        verifyUtterance: async (req: any) => {
+          verifyCalls.push(req);
+          return {
+            id: `card-${verifyCalls.length}`,
+            turnId: req.turnId,
+            timestamp: req.timestamp,
+            triggerOriginal: req.original,
+            triggerTranslation: req.translation,
+            category: "policy",
+            status: "verified",
+            depth: req.depth,
+            autoTriggered: req.autoTriggered,
+            tags: ["政策", "官方已核实", req.depth === "strong" ? "强档" : "中档", ...(req.autoTriggered ? ["自动查证"] : [])],
+            searchQueries: ["화장품 샘플 통관 식약처 예외"],
+            conclusionZh: "商业促销小样仍须满足韩国食药处进口申报要求。",
+            conclusionKo: "판촉용 샘플 역시 식약처 수입 신고 기준을 충족해야 합니다.",
+            impactZh: "我方仅配合提供成分英文资料，不作为韩国申报主体。",
+            impactKo: "당사는 성분 자료만 협조하며 한국 내 신고 주체가 아닙니다.",
+            adviceZh: "按已确认FOB边界回复：由韩方进口商提交申报。",
+            adviceKo: "확인된 FOB 역할 범위에 따라 한국 수입사가 신고하도록 안내하세요.",
+            exceptionsZh: "仅限展会现场非卖品小额展示样在特定额度内可申请豁免。",
+            exceptionsKo: "박람회 현장 전시용 비매품 소량에 한해 예외 신청이 가능합니다.",
+            effectiveDate: "2026-03-01",
+            scope: "韩国进口化妆品及赠品小样",
+            sources: [{
+              title: "식약처 화장품 수입 통관 가이드",
+              url: "https://www.mfds.go.kr/guide",
+              domain: "mfds.go.kr",
+              snippet: "화장품 샘플 통관 규정",
+              official: true,
+              fetchedAt: Date.now(),
+            }],
+            model: "upstage/solar-mini-4-5:free",
+            createdAt: Date.now(),
+          };
+        },
+      },
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.locator("html")).toHaveAttribute("data-skin", "mint-workbench");
+
+  // 1. Add a Korean slang entry via 3-part Custom Glossary modal
+  await page.getByRole("button", { name: /^词库/ }).click();
+  const glossaryDialog = page.getByRole("dialog", { name: /自定义词库/ });
+  await expect(glossaryDialog).toBeVisible();
+  await glossaryDialog.getByRole("tab", { name: /网络流行语/ }).click();
+  await glossaryDialog.getByRole("button", { name: "+ 내돈내산" }).click();
+  await expect(glossaryDialog).toContainText("我自己花钱买的");
+  await glossaryDialog.getByRole("button", { name: "保存词库" }).click();
+  await expect(glossaryDialog).toHaveCount(0);
+
+  // 2. Configure Pre-Meeting Brief from project folder and enable auto-verify
+  await page.getByRole("button", { name: /会前简报/ }).click();
+  const briefDialog = page.getByRole("dialog", { name: /项目文件夹与自动查证简报/ });
+  await briefDialog.getByRole("button", { name: "从资料预填简报" }).click();
+  await expect(briefDialog.getByLabel("2. 本场会议主题")).toHaveValue("韩国美妆入驻与食药处通关对齐");
+  await briefDialog.getByRole("button", { name: "一键并入词库" }).click();
+  await expect(briefDialog).toContainText("已并入词库");
+  await briefDialog.getByRole("button", { name: "确认简报并应用" }).click();
+  await expect(briefDialog).toHaveCount(0);
+
+  // 3. Switch Verification Depth to Strong ("强") in VerifyPanel
+  const depthGroup = page.getByRole("group", { name: "查证深度档位" });
+  await depthGroup.getByRole("button", { name: "强", exact: true }).click();
+  await expect(page.locator(".verify-depth-hint")).toContainText("深查例外、范围与生效日");
+
+  // 4. Emit a greeting (skipped) + a topic-relevant utterance with slang & unconfirmed speaker
+  await page.evaluate(() => {
+    const emit = (window as any).testEmit;
+    emit({
+      type: "turn",
+      id: "auto-1",
+      original: "안녕하세요!",
+      translation: "你好！",
+      timestamp: Date.now(),
+      final: true,
+      sourceLanguage: "ko",
+      targetLanguage: "zh",
+      speaker: "2",
+    });
+    emit({
+      type: "turn",
+      id: "auto-2",
+      original: "내돈내산 리뷰용 샘플도 한국 식약처 통관 예외가 되나요?",
+      translation: "自费测评用的小样也能走韩国食药处通关豁免吗？",
+      timestamp: Date.now() + 1000,
+      final: true,
+      sourceLanguage: "ko",
+      targetLanguage: "zh",
+      speaker: "2",
+    });
+  });
+
+  // Inline slang explanation appears on the caption without hard-replacing translation
+  const captionRow = page.locator('[data-turn-id="auto-2"]');
+  await expect(captionRow).toContainText("说话人 2 · 身份未确认");
+  await expect(captionRow.locator(".caption-slang-notes")).toContainText("流行语 · 내돈내산");
+  await expect(captionRow.locator(".caption-slang-notes")).toContainText("我自己花钱买的");
+
+  // Auto-verify card arrives in right panel with Strong tier exceptions & auto tag
+  const autoCard = page.locator(".verify-card").first();
+  await expect(autoCard).toContainText("自动查证");
+  await expect(autoCard).toContainText("强档");
+  await expect(autoCard).toContainText("仅限展会现场非卖品小额展示样");
+  await expect(autoCard).toContainText("2026-03-01");
+
+  const calls = await page.evaluate(() => (window as any).getVerifyCalls());
+  expect(calls).toHaveLength(1);
+  expect(calls[0].depth).toBe("strong");
+  expect(calls[0].speakerStatus).toBe("身份未确认");
+});

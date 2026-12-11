@@ -1,4 +1,4 @@
-export type SkinId = "retro-plain" | "cupid" | "lab-log" | "zine-doodle" | "y2k-light" | "paper";
+export type SkinId = "mint-workbench" | "paper" | "retro-plain" | "cupid" | "lab-log" | "zine-doodle" | "y2k-light";
 
 export type SkinDefinition = {
   id: SkinId;
@@ -10,9 +10,23 @@ export type SkinDefinition = {
 
 export const skins: SkinDefinition[] = [
   {
+    id: "mint-workbench",
+    name: "清爽工作台",
+    subtitle: "薄荷雾白卡片 · 柔和圆角标签与双语高可读排版",
+    swatch: ["#eef6f2", "#ffffff", "#17795b"],
+    appearance: "light",
+  },
+  {
+    id: "paper",
+    name: "纸墨极简",
+    subtitle: "圆角温润纸感 · 现代极简阅读",
+    swatch: ["#f4f3ef", "#ffffff", "#1c1b18"],
+    appearance: "light",
+  },
+  {
     id: "retro-plain",
     name: "复古素雅",
-    subtitle: "原始皮肤 · 亮色经典窗格与素墨配色",
+    subtitle: "经典窗格 · 亮色素墨配色",
     swatch: ["#ecebe6", "#ffffff", "#2c2c2a"],
     appearance: "light",
   },
@@ -44,13 +58,6 @@ export const skins: SkinDefinition[] = [
     swatch: ["#f3f0fc", "#6772e5", "#ff5ca8"],
     appearance: "light",
   },
-  {
-    id: "paper",
-    name: "纸墨极简",
-    subtitle: "圆角温润纸感 · 现代极简阅读",
-    swatch: ["#f4f3ef", "#ffffff", "#1c1b18"],
-    appearance: "light",
-  },
 ];
 
 const skinStorageKey = "translate.skin";
@@ -62,7 +69,7 @@ export function readSkin(): SkinId {
   } catch {
     /* Fall back to the default skin when storage is unavailable. */
   }
-  return "retro-plain";
+  return "mint-workbench";
 }
 
 export function saveSkin(id: SkinId) {

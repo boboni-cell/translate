@@ -1,4 +1,4 @@
-export type MeetingTurn = { id: string; original: string; timestamp: number; final: boolean; translation?: string; sourceLanguage?: string; targetLanguage?: string };
+export type MeetingTurn = { id: string; original: string; timestamp: number; final: boolean; translation?: string; sourceLanguage?: string; targetLanguage?: string; speaker?: string; asrFixed?: string[] };
 
 export function isQuestion(text: string) {
   const latest = text.trim().split(/[。！!\n]+/).filter((part) => part.trim()).at(-1)?.trim() ?? "";

@@ -3,16 +3,21 @@ import {
   ArrowDown,
   CornerUpLeft,
   ExternalLink,
+  Layers,
   MessageSquarePlus,
   Search,
   Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Target,
+  Zap,
 } from "lucide-react";
 import type {
   DesktopAPI,
+  MeetingBrief,
   VerifyCardResult,
+  VerifyDepth,
   VerifyFollowUpEntry,
   VerifySource,
 } from "../electron/types";
@@ -32,6 +37,9 @@ export interface VerifyCardItem {
   timestamp: number;
   triggerOriginal: string;
   triggerTranslation?: string;
+  depth?: VerifyDepth;
+  autoTriggered?: boolean;
+  speakerStatus?: string;
   pending?: boolean;
   error?: string;
   result?: VerifyCardResult;
@@ -48,6 +56,8 @@ function tagClass(tag: string) {
   if (tag === "待确认") return "needs-confirm";
   if (tag === "未核实" || tag === "口头估价") return "unverified";
   if (tag === "存在差异") return "conflict";
+  if (tag === "弱档" || tag === "中档" || tag === "强档") return "depth-tag";
+  if (tag === "自动查证") return "auto-tag";
   return "neutral";
 }
 
@@ -55,10 +65,21 @@ function formatClock(ts: number) {
   return new Date(ts).toLocaleTimeString("zh-CN", { hour12: false });
 }
 
+const DEPTH_OPTIONS: { id: VerifyDepth; label: string; hint: string }[] = [
+  { id: "weak", label: "弱", hint: "最相关单源先出卡" },
+  { id: "medium", label: "中", hint: "多源交叉核对差异" },
+  { id: "strong", label: "强", hint: "深查例外、范围与生效日" },
+];
+
 export function VerifyPanel({
   api,
   cards,
   ourRole,
+  depth,
+  brief,
+  onChangeDepth,
+  onOpenBrief,
+  onToggleAutoVerify,
   onChangeOurRole,
   onJumpToTurn,
   onFollowUp,
@@ -69,6 +90,11 @@ export function VerifyPanel({
   api?: DesktopAPI;
   cards: VerifyCardItem[];
   ourRole: string;
+  depth: VerifyDepth;
+  brief?: MeetingBrief;
+  onChangeDepth: (depth: VerifyDepth) => void;
+  onOpenBrief: () => void;
+  onToggleAutoVerify: (enabled: boolean) => void;
   onChangeOurRole: (value: string) => void;
   onJumpToTurn: (turnId: string) => void;
   onFollowUp: (cardId: string, question: string, forceSearch: boolean) => Promise<void>;
@@ -78,6 +104,10 @@ export function VerifyPanel({
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   const unseenCount = cards.filter((card) => card.unseen).length;
+  const verifiedCount = cards.filter((c) => c.result?.status === "verified").length;
+  const confirmCount = cards.filter((c) => c.pending || c.result?.status === "needs_confirm" || c.result?.status === "conflict").length;
+  const unverifiedCount = cards.filter((c) => c.result?.status === "unverified").length;
+  const activeDepthMeta = DEPTH_OPTIONS.find((d) => d.id === depth) ?? DEPTH_OPTIONS[1];
 
   function jumpToLatestCard() {
     onMarkAllSeen();
@@ -89,16 +119,85 @@ export function VerifyPanel({
 
   return (
     <div className="verify-panel">
-      <div className="verify-role-bar">
-        <label htmlFor="verify-our-role">我方角色 / 边界</label>
-        <input
-          id="verify-our-role"
-          type="text"
-          maxLength={200}
-          placeholder="例如：中方品牌运营方，不负责韩国本地清关与认证"
-          value={ourRole}
-          onChange={(event) => onChangeOurRole(event.target.value)}
-        />
+      <div className="verify-workbench-header">
+        <div className="verify-brief-strip">
+          <button
+            type="button"
+            className={`verify-brief-btn${brief?.confirmed ? " confirmed" : ""}`}
+            onClick={onOpenBrief}
+            title="配置项目文件夹、会议主题与我方边界"
+          >
+            <Target size={13} />
+            <span className="verify-brief-text">
+              {brief?.topic ? brief.topic : "会前简报 · 选项目文件夹"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className={`verify-auto-pill${brief?.autoVerify && brief?.confirmed ? " on" : ""}`}
+            onClick={() => {
+              if (!brief?.topic && !brief?.confirmed) onOpenBrief();
+              else onToggleAutoVerify(!brief.autoVerify);
+            }}
+            title="仅自动查证与会议主题相关的新问题，闲聊和重复问题跳过"
+          >
+            <Zap size={12} />
+            <span>{brief?.autoVerify && brief?.confirmed ? "自动查证中" : "自动查证：关"}</span>
+          </button>
+        </div>
+
+        <div className="verify-controls-row">
+          <div className="verify-depth-bar" role="group" aria-label="查证深度档位">
+            <span className="verify-depth-title">
+              <Layers size={12} /> 深度
+            </span>
+            <div className="verify-depth-switch">
+              {DEPTH_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={depth === opt.id ? "active" : ""}
+                  aria-pressed={depth === opt.id}
+                  title={opt.hint}
+                  onClick={() => onChangeDepth(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <span className="verify-depth-hint">{activeDepthMeta.hint}</span>
+          </div>
+        </div>
+
+        <div className="verify-role-bar">
+          <label htmlFor="verify-our-role">我方立场</label>
+          <input
+            id="verify-our-role"
+            type="text"
+            maxLength={240}
+            placeholder="例如：中方品牌运营方，不负责韩国本地清关与认证"
+            value={ourRole}
+            onChange={(event) => onChangeOurRole(event.target.value)}
+          />
+        </div>
+
+        {cards.length > 0 && (
+          <div className="verify-mini-stats" aria-label="查证概览统计">
+            <div className="v-stat-tile mint">
+              <span>已核实</span>
+              <strong>{verifiedCount}</strong>
+            </div>
+            <div className="v-stat-tile amber">
+              <span>待确认</span>
+              <strong>{confirmCount}</strong>
+            </div>
+            <div className="v-stat-tile rose">
+              <span>未核实</span>
+              <strong>{unverifiedCount}</strong>
+            </div>
+          </div>
+        )}
       </div>
 
       <div
@@ -117,10 +216,15 @@ export function VerifyPanel({
             <div className="verify-empty-icon" aria-hidden="true">
               <Search size={20} />
             </div>
-            <strong>点击字幕旁的「查这句」开始查证</strong>
+            <strong>点击字幕旁的「查这句」或开启「会前简报」自动查证</strong>
             <p>
-              生成中韩双语查证卡：政策仅采信政府、监管或平台官方来源，查不到会标「未核实」；价格会核对币种、地区、规格、日期与税费条件。
+              生成中韩双语查证卡：政策仅采信政府、监管或平台官方来源，查不到标「未核实」；价格逐项核对币种、地区、规格、日期与税费条件。
             </p>
+            <div className="verify-empty-pills">
+              <span className="v-tag policy">政策 · 仅官方源</span>
+              <span className="v-tag price">价格 · 五要素核对</span>
+              <span className="v-tag verified">弱/中/强三档深度</span>
+            </div>
           </div>
         ) : (
           cards.map((card) => (
@@ -199,7 +303,10 @@ function VerifyCard({
       <header className="verify-card-head">
         <div className="verify-tags">
           {card.pending ? (
-            <span className="v-tag needs-confirm">查证中</span>
+            <>
+              <span className="v-tag needs-confirm">查证中</span>
+              {card.autoTriggered && <span className="v-tag auto-tag">自动查证</span>}
+            </>
           ) : result ? (
             result.tags.map((tag) => (
               <span key={tag} className={`v-tag ${tagClass(tag)}`}>
@@ -229,7 +336,9 @@ function VerifyCard({
       {card.pending && (
         <div className="verify-loading" role="status">
           <Sparkles size={14} />
-          <span>正在提炼关键词并核对来源…</span>
+          <span>
+            正在按{card.depth === "weak" ? "弱档（单源快查）" : card.depth === "strong" ? "强档（深查例外与时效）" : "中档（交叉核对）"}核实来源…
+          </span>
         </div>
       )}
 
@@ -246,16 +355,16 @@ function VerifyCard({
         <div className="verify-body">
           <section className="verify-block">
             <div className="verify-block-label">结论 · 결론</div>
-            <p className="verify-zh" lang="zh">{result.conclusionZh}</p>
-            <p className="verify-ko" lang="ko">{result.conclusionKo}</p>
+            <p className="verify-zh" lang="zh"><span className="bilingual-pill zh">中</span>{result.conclusionZh}</p>
+            <p className="verify-ko" lang="ko"><span className="bilingual-pill ko">한</span>{result.conclusionKo}</p>
           </section>
 
           {result.category === "price" && result.priceInfo && (
             <section className="verify-price-box" aria-label="价格核对条件">
-              <div className="verify-block-label">价格条件核对</div>
+              <div className="verify-block-label">价格五要素核对</div>
               {result.priceInfo.verbalMention && (
                 <div className="verify-verbal-note">
-                  会中口头提及（非核实价）：{result.priceInfo.verbalMention}
+                  会中口头估价（非核实事实）：{result.priceInfo.verbalMention}
                 </div>
               )}
               <dl className="verify-price-grid">
@@ -289,11 +398,22 @@ function VerifyCard({
             </section>
           )}
 
-          {(result.effectiveDate || result.scope) && (
-            <div className="verify-meta-pills">
-              {result.scope && <span>适用范围：{result.scope}</span>}
-              {result.effectiveDate && <span>生效/更新：{result.effectiveDate}</span>}
-            </div>
+          {(result.exceptionsZh || result.exceptionsKo || result.effectiveDate || result.scope) && (
+            <section className="verify-strong-box" aria-label="适用范围与例外核查">
+              {(result.scope || result.effectiveDate) && (
+                <div className="verify-meta-pills">
+                  {result.scope && <span>适用范围：{result.scope}</span>}
+                  {result.effectiveDate && <span>生效/修订：{result.effectiveDate}</span>}
+                </div>
+              )}
+              {(result.exceptionsZh || result.exceptionsKo) && (
+                <div className="verify-exceptions">
+                  <div className="verify-block-label">例外与限制条件 · 예외 및 제한</div>
+                  {result.exceptionsZh && <p className="verify-zh" lang="zh">{result.exceptionsZh}</p>}
+                  {result.exceptionsKo && <p className="verify-ko" lang="ko">{result.exceptionsKo}</p>}
+                </div>
+              )}
+            </section>
           )}
 
           <section className="verify-block">
@@ -348,7 +468,7 @@ function VerifyCard({
             {linkError && <p className="form-error">{linkError}</p>}
             {result.searchQueries.length > 0 && (
               <div className="verify-queries">
-                联网检索词：{result.searchQueries.join(" · ")}
+                脱敏检索词：{result.searchQueries.join(" · ")}
               </div>
             )}
           </section>

@@ -1,11 +1,63 @@
 export type AIProvider = "ollama" | "compatible" | "anthropic";
 export type SearchProvider = "auto" | "tavily" | "brave" | "serper";
+export type VerifyDepth = "weak" | "medium" | "strong";
 export type TranslationMode = "bilingual" | "zh" | "ko" | "en" | "ja";
 export type SessionMode = "live" | "record-only";
+
+export interface AsrFixEntry {
+  id: string;
+  wrongVariants: string[];
+  correctForm: string;
+  note?: string;
+}
+
+export interface FixedTranslationEntry {
+  id: string;
+  source: string;
+  target: string;
+  kind?: "person" | "brand" | "term";
+}
+
+export interface SlangEntry {
+  id: string;
+  term: string;
+  definition: string;
+  example?: string;
+}
+
+export interface CustomGlossary {
+  asrFixes: AsrFixEntry[];
+  translations: FixedTranslationEntry[];
+  slangs: SlangEntry[];
+}
+
+export interface MeetingBrief {
+  folder?: string;
+  topic: string;
+  focusPoints: string[];
+  extractedTerms: string[];
+  ourEntity: string;
+  ourBoundary: string;
+  confirmed: boolean;
+  autoVerify: boolean;
+  updatedAt: number;
+}
+
+export interface HermesProfileSummary {
+  id: string;
+  label: string;
+  provider: AIProvider;
+  baseUrl: string;
+  model: string;
+  source: string;
+}
+
 export interface Settings {
   sonioxKey: string; role: string; terms: string;
   aiProvider: AIProvider; aiBaseUrl: string; aiModel: string; aiApiKey: string;
   searchProvider?: SearchProvider; searchApiKey?: string; ourRole?: string;
+  verifyDepth?: VerifyDepth;
+  customGlossary?: CustomGlossary;
 }
 export type VerifyCategory = "policy" | "price" | "knowledge" | "other";
 export type VerifyStatus = "verified" | "unverified" | "needs_confirm" | "conflict";
@@ -34,6 +86,9 @@ export interface VerifyCardResult {
   triggerTranslation?: string;
   category: VerifyCategory;
   status: VerifyStatus;
+  depth?: VerifyDepth;
+  autoTriggered?: boolean;
+  speakerStatus?: string;
   tags: string[];
   searchQueries: string[];
   conclusionZh: string;
@@ -42,6 +97,8 @@ export interface VerifyCardResult {
   impactKo: string;
   adviceZh: string;
   adviceKo: string;
+  exceptionsZh?: string;
+  exceptionsKo?: string;
   priceInfo?: VerifyPriceInfo;
   effectiveDate?: string;
   scope?: string;
@@ -56,6 +113,28 @@ export interface VerifyRequest {
   translation?: string;
   recentContext?: string;
   ourRole?: string;
+  depth?: VerifyDepth;
+  speakerStatus?: string;
+  autoTriggered?: boolean;
+  preplannedCategory?: VerifyCategory;
+  preplannedQueries?: string[];
+  meetingBrief?: Pick<MeetingBrief, "topic" | "focusPoints" | "ourEntity" | "ourBoundary">;
+}
+export interface AutoVerifyGateRequest {
+  turnId: string;
+  original: string;
+  translation?: string;
+  recentContext?: string;
+  speakerStatus?: string;
+  brief: Pick<MeetingBrief, "topic" | "focusPoints" | "ourEntity" | "ourBoundary">;
+  checkedTopics: string[];
+}
+export interface AutoVerifyGateResponse {
+  shouldVerify: boolean;
+  reason: string;
+  category?: VerifyCategory;
+  topicKey?: string;
+  queries?: string[];
 }
 export interface VerifyFollowUpEntry {
   question: string;
@@ -124,6 +203,9 @@ export interface SettingsStatus {
   soniox: boolean; trial?: boolean; secureStorage: boolean; role: string; terms: string; voiceprint: boolean; workSource?: string; workIndex?: WorkIndexStatus; workIndexRevision?: number;
   aiProvider: AIProvider; aiBaseUrl: string; aiModel: string; aiApiKey: boolean;
   searchProvider?: SearchProvider; searchApiKey?: boolean; ourRole?: string;
+  verifyDepth?: VerifyDepth;
+  customGlossary?: CustomGlossary;
+  hermesAvailable?: boolean;
 }
 export type SessionEvent =
   | {
@@ -132,7 +214,7 @@ export type SessionEvent =
       message?: string;
     }
   | { type: "interim"; text: string }
-  | { type: "turn"; id: string; original: string; timestamp: number; final: boolean; translation?: string; sourceLanguage?: string; targetLanguage?: string; speaker?: string }
+  | { type: "turn"; id: string; original: string; timestamp: number; final: boolean; translation?: string; sourceLanguage?: string; targetLanguage?: string; speaker?: string; asrFixed?: string[] }
   | { type: "speaker-match"; turnId: string; name: string }
   | { type: "speaker-error" }
   | { type: "recording-review"; sessionId: string; review: RecordingReview }
@@ -180,6 +262,12 @@ export interface DesktopAPI {
   cancelAnswer: (requestId: string) => Promise<void>;
   summarizeMeeting: (transcript: string, mode: MeetingSummaryMode) => Promise<MeetingSummary>;
   listAIModels: (query: AIModelQuery) => Promise<string[]>;
+  listHermesProfiles?: () => Promise<HermesProfileSummary[]>;
+  applyHermesProfile?: (profileId: string) => Promise<SettingsStatus>;
+  getMeetingBrief?: () => Promise<MeetingBrief>;
+  saveMeetingBrief?: (brief: MeetingBrief) => Promise<MeetingBrief>;
+  extractMeetingBrief?: () => Promise<MeetingBrief>;
+  gateAutoVerify?: (input: AutoVerifyGateRequest) => Promise<AutoVerifyGateResponse>;
   verifyUtterance?: (input: VerifyRequest) => Promise<VerifyCardResult>;
   followUpVerification?: (input: VerifyFollowUpRequest) => Promise<VerifyFollowUpResponse>;
   pureRecordingStart?: () => Promise<{ id: string; folderPath: string; audioPath: string }>;

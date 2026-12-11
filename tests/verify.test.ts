@@ -128,3 +128,175 @@ test("pure recording streams chunks to a dedicated folder and persists metadata 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+
+test("sanitizeSearchQuery strips PII, file paths, URLs, and verbose punctuation", async () => {
+  const { sanitizeSearchQuery } = await import("../electron/verify.js");
+  const cleaned = sanitizeSearchQuery(
+    '请查一下 /Users/alice/secret/报价单.pdf 里 user@company.com 说的 https://internal.corp/doc 韩国食药处 化妆品 通关 申报 010-1234-5678 site:go.kr',
+  );
+  assert.doesNotMatch(cleaned, /Users|secret|company\.com|internal\.corp|1234/);
+  assert.match(cleaned, /韩国食药处/);
+  assert.match(cleaned, /site:go\.kr$/);
+});
+
+test("prefilterAutoVerify skips greetings, short filler, and duplicate checked topics", async () => {
+  const { prefilterAutoVerify } = await import("../electron/verify.js");
+  assert.equal(prefilterAutoVerify("안녕하세요!").pass, false);
+  assert.equal(prefilterAutoVerify("好的收到").pass, false);
+  assert.equal(
+    prefilterAutoVerify("韩国化妆品进口食药处标准通关预审流程是什么？", ["韩国化妆品进口食药处标准通关预审流程"]).pass,
+    false,
+  );
+  assert.equal(
+    prefilterAutoVerify("今年跨境电商个人通关固有符号是不是必须实名验证？", ["首单批发阶梯价格含税条件"]).pass,
+    true,
+  );
+});
+
+test("three-part custom glossary separates ASR fixes, fixed translations, and slang context", async () => {
+  const { applyAsrFixes, findMatchingSlangs } = await import("../electron/glossary.js");
+  const { sonioxContext } = await import("../electron/soniox.js");
+
+  const glossary = {
+    asrFixes: [{ id: "1", wrongVariants: ["보보니", "博博尼"], correctForm: "Boboni", note: "主品牌" }],
+    translations: [{ id: "2", source: "올리브영", target: "Olive Young", kind: "brand" as const }],
+    slangs: [{ id: "3", term: "내돈내산", definition: "自费购买真实测评", example: "진짜 내돈내산이에요." }],
+  };
+
+  const fixed = applyAsrFixes("이번에 보보니 신제품을 올리브영에 입점합니다.", glossary.asrFixes);
+  assert.equal(fixed.text, "이번에 Boboni 신제품을 올리브영에 입점합니다.");
+  assert.deepEqual(fixed.fixed, ["Boboni"]);
+
+  const matchedSlang = findMatchingSlangs("이 후기는 협찬 아니고 내돈내산입니다.", glossary.slangs);
+  assert.equal(matchedSlang.length, 1);
+  assert.equal(matchedSlang[0].term, "내돈내산");
+
+  const ctx = sonioxContext("跨境电商", "", "bilingual", glossary);
+  assert.ok(ctx.terms?.includes("Boboni"));
+  assert.ok(ctx.terms?.includes("올리브영"));
+  assert.ok(ctx.terms?.includes("Olive Young"));
+  assert.ok(ctx.terms?.includes("내돈내산"));
+  // Only fixed translations enter translation_terms — NEVER asrFixes or slangs!
+  assert.deepEqual(ctx.translation_terms, [{ source: "올리브영", target: "Olive Young" }]);
+});
+
+test("verifyUtterance weak vs strong depth tiers control search depth and exception extraction", async (t) => {
+  const { verifyUtterance } = await import("../electron/verify.js");
+  const fakeSettings = {
+    sonioxKey: "",
+    role: "",
+    terms: "",
+    aiProvider: "ollama" as const,
+    aiBaseUrl: "http://127.0.0.1:11434/v1",
+    aiModel: "solar-test",
+    aiApiKey: "",
+    ourRole: "中方供货方",
+  };
+
+  t.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    const prompt = String(body.messages?.[1]?.content ?? "");
+    if (prompt.includes("查证路由助手")) {
+      return Response.json({
+        message: {
+          content: JSON.stringify({
+            category: "policy",
+            queries: ["식약처 화장품 수입 통관", "화장품 표준통관예정보고"],
+            exceptionQuery: "화장품 수입 통관 예외 적용범위 시행일",
+            jurisdiction: "kr",
+            verbalPrice: "",
+          }),
+        },
+      });
+    }
+    return Response.json({
+      message: {
+        content: JSON.stringify({
+          status: "verified",
+          conclusionZh: "需办理标准通关预审。",
+          conclusionKo: "표준통관예정보고가 필요합니다.",
+          impactZh: "需配合提供成分表。",
+          impactKo: "성분표를 제공해야 합니다.",
+          adviceZh: "确认韩方进口责任商资质。",
+          adviceKo: "한국 수입책임판매업자 자격을 확인하세요.",
+          exceptionsZh: "自用小额直邮或特定样品满足豁免定量时可免除部分程序。",
+          exceptionsKo: "자가사용 소액 직구 또는 특정 샘플은 일부 절차가 면제될 수 있습니다.",
+          effectiveDate: "2026-01-01",
+          scope: "韩国商业进口化妆品",
+          usedSourceIndexes: [0],
+        }),
+      },
+    });
+  });
+
+  const weakQueries: string[] = [];
+  const weakCard = await verifyUtterance(
+    { turnId: "t1", timestamp: Date.now(), original: "화장품 통관 규정이 어떻게 되나요?", depth: "weak" },
+    fakeSettings,
+    {
+      search: async (q) => {
+        weakQueries.push(q);
+        return [{
+          title: "식약처 안내",
+          url: "https://www.mfds.go.kr/rule",
+          domain: "mfds.go.kr",
+          snippet: "공식 안내",
+          official: true,
+          fetchedAt: Date.now(),
+        }];
+      },
+    },
+  );
+  assert.equal(weakQueries.length, 1);
+  assert.ok(weakCard.tags.includes("弱档"));
+
+  const strongQueries: string[] = [];
+  const strongCard = await verifyUtterance(
+    { turnId: "t2", timestamp: Date.now(), original: "화장품 통관 규정이 어떻게 되나요?", depth: "strong" },
+    fakeSettings,
+    {
+      search: async (q) => {
+        strongQueries.push(q);
+        return [{
+          title: "식약처 안내",
+          url: "https://www.mfds.go.kr/rule",
+          domain: "mfds.go.kr",
+          snippet: "공식 안내 및 예외",
+          official: true,
+          fetchedAt: Date.now(),
+        }];
+      },
+    },
+  );
+  assert.equal(strongQueries.length, 3);
+  assert.ok(strongCard.tags.includes("强档"));
+  assert.match(strongCard.exceptionsZh ?? "", /豁免/);
+  assert.equal(strongCard.effectiveDate, "2026-01-01");
+});
+
+test("discoverHermesProfiles reads local Hermes config without exposing secrets in summary", async () => {
+  const { writeFile, mkdir } = await import("node:fs/promises");
+  const { discoverHermesProfiles } = await import("../electron/hermes.js");
+  const home = await mkdtemp(path.join(os.tmpdir(), "hermes-fixture-"));
+  try {
+    const hermesDir = path.join(home, ".hermes");
+    await mkdir(hermesDir, { recursive: true });
+    await writeFile(
+      path.join(hermesDir, "config.yaml"),
+      "model:\n  default: upstage/solar-mini-4-5:free\n  provider: nous\n  base_url: https://inference-api.nousresearch.com/v1\n",
+    );
+    await writeFile(
+      path.join(hermesDir, "auth.json"),
+      JSON.stringify({ providers: { nous: { agent_key: "secret-nous-token" } } }),
+    );
+    await writeFile(path.join(hermesDir, ".env"), "OPENROUTER_API_KEY=sk-or-secret\n");
+
+    const profiles = await discoverHermesProfiles(home);
+    assert.ok(profiles.length >= 2);
+    assert.equal(profiles[0].summary.model, "upstage/solar-mini-4-5:free");
+    assert.equal("apiKey" in profiles[0].summary, false);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});

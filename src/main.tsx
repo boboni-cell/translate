@@ -11,7 +11,9 @@ import {
   Fingerprint,
   FolderOpen,
   FileText,
+  BookOpen,
   BrainCircuit,
+  Layers,
   Mic,
   Palette,
   Pause,
@@ -20,18 +22,25 @@ import {
   Search,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Square,
+  Target,
   Trash2,
   X,
   Volume2,
   AlertCircle,
 } from "lucide-react";
 import type {
+  CustomGlossary,
   DesktopAPI,
+  HermesProfileSummary,
+  MeetingBrief,
   SessionEvent,
   SessionMode,
   SearchProvider,
   SettingsStatus,
+  VerifyCategory,
+  VerifyDepth,
   WorkContext,
   WorkAnalysis,
   LocalModelStatus,
@@ -52,6 +61,9 @@ import { PixelBow, PixelHeart, PixelStar, LabClip, LabStamp, DoodleMascot } from
 import { RecordingReviewPanel } from "./recording-review";
 import { VerifyPanel, type VerifyCardItem } from "./verify";
 import { PureRecordingStudio } from "./pure-recording";
+import { MeetingBriefModal } from "./meeting-brief-modal";
+import { GlossaryModal } from "./glossary-modal";
+import { emptyCustomGlossary, findMatchingSlangs } from "../electron/glossary";
 declare global {
   interface Window {
     desktop?: DesktopAPI;
@@ -68,11 +80,14 @@ type Segment = {
   latency?: number;
   targetLanguage?: string;
   speaker?: string;
+  asrFixed?: string[];
 };
 type State = "idle" | "connecting" | "listening" | "paused" | "error";
 const aiProviders = [
   { id: "ollama", name: "本地 Ollama / Qwen", baseUrl: "http://127.0.0.1:11434/v1", model: "qwen3.8:27b" },
+  { id: "nous", name: "Hermes / Nous (Solar Free)", baseUrl: "https://inference-api.nousresearch.com/v1", model: "upstage/solar-mini-4-5:free" },
   { id: "upstage", name: "Upstage / Solar", baseUrl: "https://api.upstage.ai/v1", model: "solar-pro2" },
+  { id: "openrouter", name: "OpenRouter（Solar / 多厂商）", baseUrl: "https://openrouter.ai/api/v1", model: "" },
   { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "" },
   { id: "xai", name: "xAI / Grok", baseUrl: "https://api.x.ai/v1", model: "" },
   { id: "anthropic", name: "Anthropic / Claude", baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-5" },
@@ -81,8 +96,7 @@ const aiProviders = [
   { id: "qwen", name: "阿里云百炼 / Qwen", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "" },
   { id: "siliconflow", name: "轨迹流动 / 硅基流动", baseUrl: "https://api.siliconflow.cn/v1", model: "" },
   { id: "nanogpt", name: "NanoGPT", baseUrl: "https://api.nano-gpt.com/api/v1", model: "auto-model" },
-  { id: "openrouter", name: "OpenRouter（多厂商）", baseUrl: "https://openrouter.ai/api/v1", model: "" },
-  { id: "custom", name: "自定义兼容 API", baseUrl: "", model: "" },
+  { id: "custom", name: "自定义兼容 API / 本地 Agent 网关", baseUrl: "", model: "" },
 ] as const;
 const labels: Record<State, string> = {
   idle: "准备就绪",
@@ -184,12 +198,27 @@ function App() {
   const [showHelp, setShowHelp] = useState(false);
   const [showVoiceprint, setShowVoiceprint] = useState(false);
   const [showWorkContext, setShowWorkContext] = useState(false);
+  const [showBriefModal, setShowBriefModal] = useState(false);
+  const [showGlossaryModal, setShowGlossaryModal] = useState(false);
   const assistant = useAnswerThread(api);
   const [showAssistant, setShowAssistant] = useState(false);
   const [showVerify, setShowVerify] = useState(false);
   const [rightTab, setRightTab] = useState<"verify" | "assistant">("verify");
   const [verifyCards, setVerifyCards] = useState<VerifyCardItem[]>([]);
+  const [verifyDepth, setVerifyDepth] = useState<VerifyDepth>("medium");
+  const [meetingBrief, setMeetingBrief] = useState<MeetingBrief>({
+    topic: "",
+    focusPoints: [],
+    extractedTerms: [],
+    ourEntity: "",
+    ourBoundary: "",
+    confirmed: false,
+    autoVerify: false,
+    updatedAt: 0,
+  });
   const [ourRole, setOurRole] = useState("");
+  const seenAutoVerifyTurn = useRef("");
+  const checkedAutoTopics = useRef<string[]>([]);
   const [highlightedTurnId, setHighlightedTurnId] = useState<string>("");
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [assistantLayout, setAssistantLayout] = useState(readAssistantLayout);
@@ -237,7 +266,7 @@ function App() {
   const busy = state === "connecting" || state === "listening";
   const anyActive = busy || pureRecording;
   const configured = settings?.soniox || settings?.trial;
-  const modalOpen = showSettings || showAISettings || showHelp || showVoiceprint || showWorkContext || showRecordings || confirmClear;
+  const modalOpen = showSettings || showAISettings || showHelp || showVoiceprint || showWorkContext || showBriefModal || showGlossaryModal || showRecordings || confirmClear;
   useEffect(() => {
     if (showRecordings) void api?.recordingHistory?.().then((history) => {
       setRecordingHistory(history);
@@ -266,7 +295,15 @@ function App() {
       ? { ...value, workSource: previous.workSource, workIndex: previous.workIndex, workIndexRevision: previous.workIndexRevision }
       : value);
     if (value.ourRole !== undefined && value.ourRole.trim()) setOurRole(value.ourRole);
+    if (value.verifyDepth) setVerifyDepth(value.verifyDepth);
   }
+  useEffect(() => {
+    void api?.getMeetingBrief?.().then((loaded) => {
+      setMeetingBrief(loaded);
+      const roleFromBrief = [loaded.ourEntity, loaded.ourBoundary].filter(Boolean).join(" · ");
+      if (roleFromBrief && !ourRole) setOurRole(roleFromBrief);
+    }).catch(() => {});
+  }, [api]);
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
       if ((recordEnabled && busy) || pureRecording || recordings.some((item) => !item.saved)) {
@@ -552,7 +589,16 @@ function App() {
     if (typed) setAskText("");
     void assistant.ask(latest, (id, history) => api.askConversation(transcript, latest, translation?.slice(-240), id, history));
   }
-  async function runVerifyRequest(cardId: string, segment: Segment) {
+  async function runVerifyRequest(
+    cardId: string,
+    segment: Segment,
+    extra: {
+      depth?: VerifyDepth;
+      autoTriggered?: boolean;
+      preplannedCategory?: VerifyCategory;
+      preplannedQueries?: string[];
+    } = {},
+  ) {
     if (!api?.verifyUtterance) {
       setVerifyCards((items) => items.map((item) => item.id === cardId
         ? { ...item, pending: false, error: "当前环境不支持查证服务。" } : item));
@@ -562,6 +608,11 @@ function App() {
     const contextLines = idx >= 0
       ? captions.slice(Math.max(0, idx - 3), idx + 1).map((item) => `${item.original}${item.translation ? ` (${item.translation})` : ""}`).join("\n")
       : "";
+    const speakerLabel = segment.speaker
+      ? (matchedTurns[segment.id] ?? "身份未确认")
+      : "身份未确认";
+    const chosenDepth = extra.depth ?? verifyDepth;
+    checkedAutoTopics.current.push(segment.original.slice(0, 80));
     try {
       const result = await api.verifyUtterance({
         turnId: segment.id,
@@ -570,6 +621,19 @@ function App() {
         translation: segment.translation,
         recentContext: contextLines,
         ourRole: ourRole.trim() || settings?.ourRole || settings?.role || "",
+        depth: chosenDepth,
+        speakerStatus: speakerLabel,
+        autoTriggered: extra.autoTriggered,
+        preplannedCategory: extra.preplannedCategory,
+        preplannedQueries: extra.preplannedQueries,
+        meetingBrief: meetingBrief.confirmed || meetingBrief.topic
+          ? {
+              topic: meetingBrief.topic,
+              focusPoints: meetingBrief.focusPoints,
+              ourEntity: meetingBrief.ourEntity,
+              ourBoundary: meetingBrief.ourBoundary,
+            }
+          : undefined,
       });
       setVerifyCards((items) => items.map((item) => item.id === cardId
         ? { ...item, pending: false, error: undefined, result, unseen: true }
@@ -580,37 +644,51 @@ function App() {
         : item));
     }
   }
-  function verifySegment(segment: Segment) {
+  function verifySegment(
+    segment: Segment,
+    extra: {
+      autoTriggered?: boolean;
+      preplannedCategory?: VerifyCategory;
+      preplannedQueries?: string[];
+    } = {},
+  ) {
     if (!api || !segment.original.trim()) return;
     const cardId = crypto.randomUUID();
-    const shouldMarkUnseen = verifyCards.length > 0 || !showVerify || rightTab !== "verify";
+    const shouldMarkUnseen = extra.autoTriggered === true || verifyCards.length > 0 || !showVerify || rightTab !== "verify";
     const placeholder: VerifyCardItem = {
       id: cardId,
       turnId: segment.id,
       timestamp: segment.timestamp,
       triggerOriginal: segment.original,
       triggerTranslation: segment.translation,
+      depth: verifyDepth,
+      autoTriggered: extra.autoTriggered,
+      speakerStatus: segment.speaker ? (matchedTurns[segment.id] ?? "身份未确认") : "身份未确认",
       pending: true,
       followUps: [],
       unseen: shouldMarkUnseen,
     };
     setVerifyCards((items) => [...items, placeholder]);
-    if (!showVerify) {
+    if (!showVerify && !extra.autoTriggered) {
       setShowVerify(true);
       setRightTab("verify");
     }
-    void runVerifyRequest(cardId, segment);
+    void runVerifyRequest(cardId, segment, { ...extra, depth: verifyDepth });
   }
   function retryVerifyCard(card: VerifyCardItem) {
     setVerifyCards((items) => items.map((item) => item.id === card.id
-      ? { ...item, pending: true, error: undefined } : item));
-    void runVerifyRequest(card.id, {
-      id: card.turnId,
-      original: card.triggerOriginal,
-      translation: card.triggerTranslation,
-      timestamp: card.timestamp,
-      confidence: 1,
-    });
+      ? { ...item, pending: true, error: undefined, depth: verifyDepth } : item));
+    void runVerifyRequest(
+      card.id,
+      {
+        id: card.turnId,
+        original: card.triggerOriginal,
+        translation: card.triggerTranslation,
+        timestamp: card.timestamp,
+        confidence: 1,
+      },
+      { depth: verifyDepth, autoTriggered: card.autoTriggered },
+    );
   }
   async function followUpCard(cardId: string, question: string, forceSearch: boolean) {
     if (!api?.followUpVerification) return;
@@ -722,6 +800,58 @@ function App() {
     }
   }, [turns, triggerMode, state, assistant.pending, modalOpen]);
   useEffect(() => {
+    const prevIdx = seenAutoVerifyTurn.current
+      ? turns.findIndex((t) => t.id === seenAutoVerifyTurn.current)
+      : -1;
+    const newlyFinalized = turns.slice(prevIdx + 1).filter((t) => t.final && t.original.trim());
+    if (!newlyFinalized.length) return;
+    seenAutoVerifyTurn.current = newlyFinalized.at(-1)!.id;
+    if (
+      !api?.gateAutoVerify ||
+      sessionMode !== "live" ||
+      !meetingBrief.confirmed ||
+      !meetingBrief.autoVerify ||
+      (!meetingBrief.topic.trim() && !meetingBrief.focusPoints.length)
+    ) {
+      return;
+    }
+    // Evaluate in background without blocking captions
+    for (const candidate of newlyFinalized.slice(-2)) {
+      if (verifyCards.some((c) => c.turnId === candidate.id)) continue;
+      const idx = turns.findIndex((t) => t.id === candidate.id);
+      const recentContext = idx > 0
+        ? turns.slice(Math.max(0, idx - 2), idx).map((t) => t.original).join("\n")
+        : "";
+      const speakerLabel = candidate.speaker ? (matchedTurns[candidate.id] ?? "身份未确认") : "身份未确认";
+      void api.gateAutoVerify({
+        turnId: candidate.id,
+        original: candidate.original,
+        translation: candidate.translation,
+        recentContext,
+        speakerStatus: speakerLabel,
+        brief: {
+          topic: meetingBrief.topic,
+          focusPoints: meetingBrief.focusPoints,
+          ourEntity: meetingBrief.ourEntity,
+          ourBoundary: meetingBrief.ourBoundary,
+        },
+        checkedTopics: [...checkedAutoTopics.current],
+      }).then((gate) => {
+        if (!gate.shouldVerify) return;
+        if (gate.topicKey) checkedAutoTopics.current.push(gate.topicKey);
+        verifySegment(
+          { ...candidate, confidence: 1 },
+          {
+            autoTriggered: true,
+            preplannedCategory: gate.category,
+            preplannedQueries: gate.queries,
+          },
+        );
+      }).catch(() => {});
+    }
+  }, [turns, sessionMode, meetingBrief, api]);
+
+  useEffect(() => {
     if (modalOpen) return;
     const shortcut = (event: KeyboardEvent) => {
       if (event.key === "Escape" && showAssistant) { closeAssistant(); return; }
@@ -743,6 +873,8 @@ function App() {
     setHighlightedTurnId("");
     queuedQuestion.current = undefined;
     seenTurn.current = "";
+    seenAutoVerifyTurn.current = "";
+    checkedAutoTopics.current = [];
     setSummarizing(undefined);
     setMeetingSummary(undefined);
     await pause();
@@ -828,6 +960,21 @@ function App() {
           </span>
         </div>
         <nav className="topbar-nav" aria-label="工具与设置">
+          <button className={`nav-chip${meetingBrief.confirmed ? " has-active" : ""}`} onClick={() => setShowBriefModal(true)}>
+            <Target size={14} />
+            <span>会前简报</span>
+            {meetingBrief.confirmed && <span className="chip-dot ok" title="简报已确认" />}
+            {meetingBrief.confirmed && meetingBrief.autoVerify && <span className="chip-meta mint">自动</span>}
+          </button>
+          <button className="nav-chip" onClick={() => setShowGlossaryModal(true)}>
+            <BookOpen size={14} />
+            <span>词库</span>
+            {((settings?.customGlossary?.asrFixes.length ?? 0) + (settings?.customGlossary?.translations.length ?? 0) + (settings?.customGlossary?.slangs.length ?? 0)) > 0 && (
+              <span className="chip-meta">
+                {(settings?.customGlossary?.asrFixes.length ?? 0) + (settings?.customGlossary?.translations.length ?? 0) + (settings?.customGlossary?.slangs.length ?? 0)}
+              </span>
+            )}
+          </button>
           <button className="nav-chip" onClick={() => setShowWorkContext(true)}>
             <FolderOpen size={14} />
             <span>工作文件</span>
@@ -1062,20 +1209,30 @@ function App() {
                 <div className="transcript-list">
                   {captions.map((segment) => {
                     const linkedCard = verifyCards.find((card) => card.turnId === segment.id);
+                    const matchedSlangs = findMatchingSlangs(
+                      `${segment.original}\n${segment.translation ?? ""}`,
+                      settings?.customGlossary?.slangs ?? [],
+                    );
+                    const speakerName = matchedTurns[segment.id];
                     return (
                     <div
-                      className={`transcript-row${highlightedTurnId === segment.id ? " is-highlighted" : ""}`}
+                      className={`transcript-row${highlightedTurnId === segment.id ? " is-highlighted" : ""}${segment.sourceLanguage ? ` src-${segment.sourceLanguage}` : ""}`}
                       key={segment.id}
                       data-turn-id={segment.id}
                     >
                       <div className="original">
                         <div className="segment-meta">
-                          <span className="lang-tag">
+                          <span className={`lang-tag${segment.sourceLanguage ? ` lang-${segment.sourceLanguage}` : ""}`}>
                             {segment.sourceLanguage === "zh" ? "中文原文" : segment.sourceLanguage === "ko" ? "韩语原文" : "原文"}
                           </span>
-                          {segment.speaker && <span className="lang-tag">
-                            { `说话人 ${segment.speaker} · ${matchedTurns[segment.id] ?? "身份未确认"}` }
+                          {segment.speaker && <span className={`lang-tag ${speakerName ? "speaker-confirmed" : "speaker-unconfirmed"}`}>
+                            { `说话人 ${segment.speaker} · ${speakerName ?? "身份未确认"}` }
                           </span>}
+                          {segment.asrFixed && segment.asrFixed.length > 0 && (
+                            <span className="asr-fixed-pill" title="已按自定义词库自动纠正误听专名">
+                              已纠偏：{segment.asrFixed.join("、")}
+                            </span>
+                          )}
                           <time>
                             {new Date(segment.timestamp).toLocaleTimeString(
                               "zh-CN",
@@ -1109,6 +1266,17 @@ function App() {
                           </div>
                         )}
                       </div>
+                      {matchedSlangs.length > 0 && (
+                        <div className="caption-slang-notes" aria-label="流行语语境提示">
+                          {matchedSlangs.map((slang) => (
+                            <div key={slang.id} className="slang-note-chip">
+                              <span className="v-tag mini price">流行语 · {slang.term}</span>
+                              <span>{slang.definition}</span>
+                              {slang.example && <small>例：{slang.example}</small>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   );
                   })}
@@ -1206,6 +1374,33 @@ function App() {
                 api={api}
                 cards={verifyCards}
                 ourRole={ourRole}
+                depth={verifyDepth}
+                brief={meetingBrief}
+                onChangeDepth={(nextDepth) => {
+                  setVerifyDepth(nextDepth);
+                  if (api && settings && !busy) {
+                    void api.saveSettings({
+                      sonioxKey: "",
+                      role: settings.role ?? "",
+                      terms: settings.terms ?? "",
+                      aiProvider: settings.aiProvider,
+                      aiBaseUrl: settings.aiBaseUrl,
+                      aiModel: settings.aiModel,
+                      aiApiKey: "",
+                      searchProvider: settings.searchProvider,
+                      searchApiKey: "",
+                      ourRole: ourRole || settings.ourRole || "",
+                      verifyDepth: nextDepth,
+                      customGlossary: settings.customGlossary,
+                    }).then(applySettings).catch(() => {});
+                  }
+                }}
+                onOpenBrief={() => setShowBriefModal(true)}
+                onToggleAutoVerify={(enabled) => {
+                  const next = { ...meetingBrief, autoVerify: enabled, confirmed: true, updatedAt: Date.now() };
+                  setMeetingBrief(next);
+                  void api?.saveMeetingBrief?.(next).catch(() => {});
+                }}
                 onChangeOurRole={setOurRole}
                 onJumpToTurn={jumpToTurn}
                 onFollowUp={followUpCard}
@@ -1455,6 +1650,82 @@ function App() {
           modelName={settings?.aiModel}
           close={() => setShowWorkContext(false)}
           updated={applySettings}
+        />
+      )}
+      {showBriefModal && (
+        <MeetingBriefModal
+          api={api}
+          brief={meetingBrief}
+          folder={settings?.workSource}
+          workIndex={settings?.workIndex}
+          onClose={() => setShowBriefModal(false)}
+          onSettingsUpdated={applySettings}
+          onSaveBrief={async (next) => {
+            const savedBrief = api?.saveMeetingBrief ? await api.saveMeetingBrief(next) : next;
+            setMeetingBrief(savedBrief);
+            const combined = [savedBrief.ourEntity, savedBrief.ourBoundary].filter(Boolean).join(" · ");
+            if (combined) setOurRole(combined);
+            if (!showVerify) {
+              setShowVerify(true);
+              setRightTab("verify");
+            }
+          }}
+          onImportTermsToGlossary={async (newTerms) => {
+            if (!api || !settings) return;
+            const current = settings.customGlossary ?? emptyCustomGlossary();
+            const addedTranslations = [...current.translations];
+            const addedAsr = [...current.asrFixes];
+            for (const raw of newTerms) {
+              const parts = raw.split("→").map((p) => p.trim());
+              if (parts.length === 2 && parts[0] && parts[1]) {
+                if (!addedTranslations.some((t) => t.source.toLowerCase() === parts[0].toLowerCase())) {
+                  addedTranslations.push({ id: crypto.randomUUID(), source: parts[0], target: parts[1], kind: "term" });
+                }
+              } else if (raw.trim() && !addedAsr.some((a) => a.correctForm.toLowerCase() === raw.trim().toLowerCase())) {
+                addedAsr.push({ id: crypto.randomUUID(), wrongVariants: [], correctForm: raw.trim(), note: "从项目资料提取" });
+              }
+            }
+            const nextSettings = await api.saveSettings({
+              sonioxKey: "",
+              role: settings.role ?? "",
+              terms: settings.terms ?? "",
+              aiProvider: settings.aiProvider,
+              aiBaseUrl: settings.aiBaseUrl,
+              aiModel: settings.aiModel,
+              aiApiKey: "",
+              searchProvider: settings.searchProvider,
+              searchApiKey: "",
+              ourRole: ourRole || settings.ourRole || "",
+              verifyDepth: settings.verifyDepth ?? verifyDepth,
+              customGlossary: { ...current, asrFixes: addedAsr, translations: addedTranslations },
+            });
+            applySettings(nextSettings);
+          }}
+        />
+      )}
+      {showGlossaryModal && (
+        <GlossaryModal
+          glossary={settings?.customGlossary ?? emptyCustomGlossary()}
+          busy={busy}
+          onClose={() => setShowGlossaryModal(false)}
+          onSave={async (nextGlossary: CustomGlossary) => {
+            if (!api || !settings) return;
+            const nextSettings = await api.saveSettings({
+              sonioxKey: "",
+              role: settings.role ?? "",
+              terms: settings.terms ?? "",
+              aiProvider: settings.aiProvider,
+              aiBaseUrl: settings.aiBaseUrl,
+              aiModel: settings.aiModel,
+              aiApiKey: "",
+              searchProvider: settings.searchProvider,
+              searchApiKey: "",
+              ourRole: ourRole || settings.ourRole || "",
+              verifyDepth: settings.verifyDepth ?? verifyDepth,
+              customGlossary: nextGlossary,
+            });
+            applySettings(nextSettings);
+          }}
         />
       )}
       {showHelp && (
@@ -1820,10 +2091,15 @@ function SettingsDialog({
   const [searchProvider, setSearchProvider] = useState<SearchProvider>(settings?.searchProvider ?? "auto");
   const [searchApiKey, setSearchApiKey] = useState("");
   const [ourRole, setOurRole] = useState(settings?.ourRole ?? "");
+  const [hermesProfiles, setHermesProfiles] = useState<HermesProfileSummary[]>([]);
+  const [applyingHermesId, setApplyingHermesId] = useState("");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [aiVendor, setAiVendor] = useState(() => settings?.aiProvider === "ollama" ? "ollama" :
     aiProviders.find((provider) => provider.id !== "ollama" && provider.id !== "custom" && provider.baseUrl === settings?.aiBaseUrl)?.id ?? "custom");
+  useEffect(() => {
+    void api?.listHermesProfiles?.().then(setHermesProfiles).catch(() => {});
+  }, [api]);
   useEffect(() => {
     setRole(settings?.role ?? "");
     setProfession(professionPresets.find((item) => item.name === settings?.role)?.id ?? "custom");
@@ -1846,7 +2122,20 @@ function SettingsDialog({
     setSaving(true);
     setError("");
     try {
-      saved(await api.saveSettings({ sonioxKey, role, terms, aiProvider, aiBaseUrl, aiModel, aiApiKey, searchProvider, searchApiKey, ourRole }));
+      saved(await api.saveSettings({
+        sonioxKey,
+        role,
+        terms,
+        aiProvider,
+        aiBaseUrl,
+        aiModel,
+        aiApiKey,
+        searchProvider,
+        searchApiKey,
+        ourRole,
+        verifyDepth: settings?.verifyDepth,
+        customGlossary: settings?.customGlossary,
+      }));
     } catch (err) {
       setError(microphoneError(err));
     } finally {
@@ -1915,6 +2204,45 @@ function SettingsDialog({
             onChange={(e) => setTerms(e.target.value)} disabled={busy} />
           <p className="modal-note">每行可填一个术语，或用「原词 → 译法」指定中韩译名。开始翻译时，职业背景和术语会发送至 Soniox。</p>
           </>}
+          {hermesProfiles.length > 0 && (
+            <div className="hermes-sync-card">
+              <div className="hermes-sync-head">
+                <Sparkles size={14} />
+                <strong>本机 Hermes Agent 模型一键切换</strong>
+                <span className="v-tag mini verified">已检测到 {hermesProfiles.length} 个可用配置</span>
+              </div>
+              <p>点击即可直接使用你在 Hermes 里跑通的 Solar 或其他 Agent 模型（查证默认关闭推理，不阻塞字幕）：</p>
+              <div className="hermes-profile-list">
+                {hermesProfiles.map((prof) => {
+                  const isCurrent = aiModel === prof.model && aiBaseUrl === prof.baseUrl;
+                  return (
+                    <button
+                      key={prof.id}
+                      type="button"
+                      disabled={busy || !!applyingHermesId}
+                      className={`hermes-profile-btn${isCurrent ? " active" : ""}`}
+                      onClick={async () => {
+                        if (!api?.applyHermesProfile) return;
+                        setApplyingHermesId(prof.id);
+                        setError("");
+                        try {
+                          const next = await api.applyHermesProfile(prof.id);
+                          saved(next);
+                        } catch (err) {
+                          setError(microphoneError(err));
+                        } finally {
+                          setApplyingHermesId("");
+                        }
+                      }}
+                    >
+                      <span>{prof.label}</span>
+                      {isCurrent && <Check size={12} />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           <label className="field-label" htmlFor="ai-provider">模型厂商</label>
           <select id="ai-provider" value={aiVendor} onChange={(event) => {
             const vendor = event.target.value as typeof aiProviders[number]["id"];
@@ -1961,19 +2289,21 @@ function SettingsDialog({
               placeholder={settings?.aiApiKey ? "留空保留已保存的密钥" : "API 密钥"}
               value={aiApiKey} onChange={(event) => setAiApiKey(event.target.value)} disabled={busy} />
           </>}
-          <label className="field-label" htmlFor="search-provider">查证联网搜索源（可选）</label>
+          <label className="field-label" htmlFor="search-provider">
+            查证联网搜索源（支持免费 Tavily） {settings?.searchApiKey && <span><Check size={12} />密钥已就绪</span>}
+          </label>
           <select id="search-provider" value={searchProvider}
             onChange={(event) => setSearchProvider(event.target.value as SearchProvider)} disabled={busy}>
-            <option value="auto">自动（内置网页搜索 / 已配密钥优先）</option>
-            <option value="tavily">Tavily Search API</option>
+            <option value="tavily">Tavily Search API（推荐 · 支持每月免费额度）</option>
+            <option value="auto">自动（优先使用已填 Tavily / 内置网页搜索兜底）</option>
             <option value="brave">Brave Search API</option>
             <option value="serper">Serper (Google Search API)</option>
           </select>
           <label className="field-label" htmlFor="search-api-key">
-            搜索 API Key（可选） {settings?.searchApiKey && <span><Check size={12} />已保存</span>}
+            搜索 API Key（如 tvly-...，可选） {settings?.searchApiKey && <span><Check size={12} />已保存</span>}
           </label>
           <input id="search-api-key" type="password" autoComplete="off"
-            placeholder={settings?.searchApiKey ? "留空保留已保存的搜索密钥" : "留空将自动使用内置公开网页搜索"}
+            placeholder={settings?.searchApiKey ? "留空保留已保存的 Tavily/搜索密钥" : "填入免费 Tavily Key (tvly-...) 效果最佳，留空则用内置搜索"}
             value={searchApiKey} onChange={(event) => setSearchApiKey(event.target.value)} disabled={busy} />
           <label className="field-label" htmlFor="our-role">我方角色与职责边界（查证建议用，可选）</label>
           <input id="our-role" maxLength={1000} value={ourRole}

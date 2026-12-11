@@ -16,7 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import { serviceError } from "./translation.js";
 import { sonioxConfig, sonioxContext, SonioxTurns, type SonioxResponse } from "./soniox.js";
-import type { AIModelQuery, Settings, SettingsStatus, SessionEvent, TranslationMode, WorkIndexStatus, WorkAnswer, VerifyRequest, VerifyFollowUpRequest } from "./types.js";
+import type { AIModelQuery, AutoVerifyGateRequest, MeetingBrief, Settings, SettingsStatus, SessionEvent, TranslationMode, WorkIndexStatus, WorkAnswer, VerifyDepth, VerifyRequest, VerifyFollowUpRequest } from "./types.js";
 import { createVoiceprint, createVoiceprintFromClips, identifyVoice, prepareSpeakerModel, SpeakerAudio, type Voiceprint } from "./speaker.js";
 import { WorkIndex } from "./work-context.js";
 import { analyzeWorkContext, LOCAL_MODEL, localModelStatus } from "./ollama.js";
@@ -24,7 +24,10 @@ import { analyzeConversation, askWorkQuestion, listAIModels, summarizeMeeting, r
 import { endTrialLease, requestTrialLease, type TrialLease } from "./trial.js";
 import { mergeRecordingGlossary, RecordedMeeting, speakerSampleWav } from "./recording-review.js";
 import { readRecordingPcm, transcribeRecording } from "./work-files.js";
-import { verifyUtterance, followUpVerification } from "./verify.js";
+import { verifyUtterance, followUpVerification, gateAutoVerification } from "./verify.js";
+import { applyAsrFixes, emptyCustomGlossary, normalizeCustomGlossary } from "./glossary.js";
+import { discoverHermesProfiles, discoverTavilyKeyFromEnv, hasLocalHermes } from "./hermes.js";
+import { defaultMeetingBrief, extractMeetingBriefFromWork, normalizeMeetingBrief } from "./meeting-brief.js";
 import {
   abortActivePureRecordings,
   appendPureRecordingChunk,
@@ -50,7 +53,9 @@ let settings: Settings = {
   sonioxKey: "", role: "", terms: "", aiProvider: "ollama",
   aiBaseUrl: "http://127.0.0.1:11434/v1", aiModel: "qwen3.8:27b", aiApiKey: "",
   searchProvider: "auto", searchApiKey: "", ourRole: "",
+  verifyDepth: "medium", customGlossary: emptyCustomGlossary(),
 };
+let meetingBrief: MeetingBrief = defaultMeetingBrief();
 let socket: WebSocket | undefined;
 let keepAlive: ReturnType<typeof setInterval> | undefined;
 let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -209,6 +214,19 @@ async function reviewSample(review: RecordedMeeting, offset: number) {
   return clip;
 }
 const workSourcePath = () => path.join(app.getPath("userData"), "work-source.json");
+const meetingBriefPath = () => path.join(app.getPath("userData"), "meeting-brief.json");
+async function persistSettings(next: Settings) {
+  if (!safeStorage.isEncryptionAvailable()) throw new Error("系统安全存储不可用，无法保存密钥。");
+  const file = settingsPath();
+  await writeFile(file + ".tmp", safeStorage.encryptString(JSON.stringify(next)), { mode: 0o600 });
+  await rename(file + ".tmp", file);
+}
+async function persistMeetingBrief(next: MeetingBrief) {
+  const file = meetingBriefPath();
+  await writeFile(file + ".tmp", JSON.stringify(next, null, 2), { mode: 0o600 });
+  await rename(file + ".tmp", file);
+  meetingBrief = next;
+}
 async function ensureEnvFile() {
   if (existsSync(envPath())) return;
   await mkdir(app.getPath("userData"), { recursive: true, mode: 0o700 });
@@ -242,8 +260,11 @@ const status = (): SettingsStatus => ({
   aiModel: settings.aiModel,
   aiApiKey: !!settings.aiApiKey,
   searchProvider: settings.searchProvider ?? "auto",
-  searchApiKey: !!settings.searchApiKey,
+  searchApiKey: !!(settings.searchApiKey || process.env.TAVILY_API_KEY),
   ourRole: settings.ourRole ?? "",
+  verifyDepth: settings.verifyDepth ?? "medium",
+  customGlossary: normalizeCustomGlossary(settings.customGlossary),
+  hermesAvailable: hasLocalHermes(),
 });
 function publishWorkIndex() {
   workIndexRevision++;
@@ -509,7 +530,7 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
       }
       ws.send(JSON.stringify({
         ...sonioxConfig(sampleRate, mode),
-        context: sonioxContext(settings.role, settings.terms, mode),
+        context: sonioxContext(settings.role, settings.terms, mode, settings.customGlossary),
       }));
       opened = true;
       active = true;
@@ -544,14 +565,17 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
       for (const turn of turns.accept(result)) {
         const turnId = `${id}-${turn.id}`;
         const time = turn.startMs === undefined ? Date.now() : timestamp + turn.startMs;
-        emit({ ...turn, type: "turn", id: turnId, timestamp: time,
+        const asrResult = applyAsrFixes(turn.original, settings.customGlossary?.asrFixes ?? []);
+        const fixedOriginal = asrResult.text;
+        emit({ ...turn, original: fixedOriginal, type: "turn", id: turnId, timestamp: time,
+          ...(asrResult.fixed.length ? { asrFixed: asrResult.fixed } : {}),
           targetLanguage: mode === "bilingual" ? (turn.sourceLanguage === "zh" ? "ko" : turn.sourceLanguage === "ko" ? "zh" : undefined) : mode,
         });
-        if (turn.final && turn.original) review?.caption(turn);
-        if (turn.justFinalized && turn.speaker && turn.original) {
+        if (turn.final && fixedOriginal) review?.caption({ ...turn, original: fixedOriginal });
+        if (turn.justFinalized && turn.speaker && fixedOriginal) {
           const { speakerStartMs: startMs, speakerEndMs: endMs } = turn;
           const range = startMs !== undefined && endMs !== undefined ? { startMs, endMs } : undefined;
-          review?.speaker(turn.speaker, turn.original, range);
+          review?.speaker(turn.speaker, fixedOriginal, range);
           if (audio && range && participants.length && !speakerModelFailed) pendingTurns.set(turnId, range);
         }
       }
@@ -591,6 +615,16 @@ void app.whenReady().then(async () => {
   }
   const envKey = await sonioxKeyFromEnv();
   if (envKey) settings.sonioxKey = envKey;
+  settings.customGlossary = normalizeCustomGlossary(settings.customGlossary);
+  if (!settings.searchApiKey) {
+    const tavilyEnv = await discoverTavilyKeyFromEnv(envPath());
+    if (tavilyEnv) settings.searchApiKey = tavilyEnv;
+  }
+  try {
+    meetingBrief = normalizeMeetingBrief(JSON.parse(await readFile(meetingBriefPath(), "utf8")));
+  } catch {
+    meetingBrief = defaultMeetingBrief(undefined, settings.ourRole || settings.role);
+  }
   try {
     const parsed = JSON.parse(await readFile(workSourcePath(), "utf8")) as { path?: string; usingModel?: boolean };
     if (typeof parsed.path === "string" && parsed.path) setWorkSource(parsed.path, parsed.usingModel === true);
@@ -707,6 +741,71 @@ void app.whenReady().then(async () => {
     }
     ensureAIConfigured();
     return verifyUtterance(req, settings);
+  });
+  handle("verify:auto-gate", async (input: unknown) => {
+    const req = input as AutoVerifyGateRequest;
+    if (!req || typeof req.original !== "string" || !req.original.trim() || !req.brief) {
+      return { shouldVerify: false, reason: "输入无效" };
+    }
+    ensureAIConfigured();
+    return gateAutoVerification(req, settings);
+  });
+  handle("hermes:list-profiles", async () => {
+    const profiles = await discoverHermesProfiles();
+    return profiles.map((p) => p.summary);
+  });
+  handle("hermes:apply-profile", async (profileId: unknown) => {
+    if (active || socket) throw new Error("请先暂停收音再切换模型。");
+    if (typeof profileId !== "string" || !profileId) throw new Error("配置 ID 无效。");
+    const profiles = await discoverHermesProfiles();
+    const target = profiles.find((p) => p.summary.id === profileId);
+    if (!target) throw new Error("未找到对应的本机 Hermes 模型配置。");
+    const next: Settings = {
+      ...settings,
+      aiProvider: target.summary.provider,
+      aiBaseUrl: target.summary.baseUrl,
+      aiModel: target.summary.model,
+      aiApiKey: target.apiKey || settings.aiApiKey,
+    };
+    await persistSettings(next);
+    const modelChanged = settings.aiProvider !== next.aiProvider || settings.aiModel !== next.aiModel ||
+      settings.aiBaseUrl !== next.aiBaseUrl || settings.aiApiKey !== next.aiApiKey;
+    settings = next;
+    if (modelChanged && workSource?.usingModel) setWorkSource(workSource.index.folder, true);
+    return status();
+  });
+  handle("brief:get", () => ({
+    ...meetingBrief,
+    folder: workSource?.index.folder ?? meetingBrief.folder,
+  }));
+  handle("brief:save", async (input: unknown) => {
+    const normalized = normalizeMeetingBrief({
+      ...(input as Partial<MeetingBrief>),
+      folder: workSource?.index.folder ?? (input as Partial<MeetingBrief>)?.folder,
+      updatedAt: Date.now(),
+    });
+    await persistMeetingBrief(normalized);
+    const combinedRole = [
+      normalized.ourEntity && `${normalized.ourEntity}`,
+      normalized.ourBoundary && `${normalized.ourBoundary}`,
+    ].filter(Boolean).join(" · ");
+    if (combinedRole && safeStorage.isEncryptionAvailable() && !active && !socket) {
+      const next = { ...settings, ourRole: combinedRole.slice(0, 1000) };
+      await persistSettings(next).catch(() => {});
+      settings = next;
+    }
+    return normalized;
+  });
+  handle("brief:extract", async () => {
+    const context = connectedIndex().latest();
+    const extracted = await extractMeetingBriefFromWork(context, settings);
+    const merged: MeetingBrief = {
+      ...extracted,
+      ourEntity: extracted.ourEntity || meetingBrief.ourEntity,
+      ourBoundary: extracted.ourBoundary || meetingBrief.ourBoundary,
+    };
+    await persistMeetingBrief(merged);
+    return merged;
   });
   handle("verify:follow-up", async (input: unknown) => {
     const req = input as VerifyFollowUpRequest;
@@ -943,6 +1042,12 @@ void app.whenReady().then(async () => {
     const searchProvider = input.searchProvider && ["auto", "tavily", "brave", "serper"].includes(input.searchProvider)
       ? input.searchProvider
       : (settings.searchProvider ?? "auto");
+    const verifyDepth: VerifyDepth = input.verifyDepth && ["weak", "medium", "strong"].includes(input.verifyDepth)
+      ? input.verifyDepth
+      : (settings.verifyDepth ?? "medium");
+    const customGlossary = input.customGlossary
+      ? normalizeCustomGlossary(input.customGlossary)
+      : normalizeCustomGlossary(settings.customGlossary);
     const ourRole = typeof input.ourRole === "string" ? input.ourRole.trim().slice(0, 1000) : (settings.ourRole ?? "");
     const searchApiKey = typeof input.searchApiKey === "string" && input.searchApiKey.trim()
       ? input.searchApiKey.trim()
@@ -951,7 +1056,7 @@ void app.whenReady().then(async () => {
       role: input.role.trim(), terms: input.terms.trim(), aiProvider: input.aiProvider,
       aiBaseUrl: baseUrl || settings.aiBaseUrl, aiModel: input.aiModel.trim() || settings.aiModel,
       aiApiKey: input.aiApiKey.trim() || settings.aiApiKey,
-      searchProvider, searchApiKey, ourRole };
+      searchProvider, searchApiKey, ourRole, verifyDepth, customGlossary };
     await writeFile(
       settingsPath(),
       safeStorage.encryptString(JSON.stringify(next)),
