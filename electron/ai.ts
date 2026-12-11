@@ -103,6 +103,10 @@ export async function warmAnswerModel(settings: Settings) {
   await response.body?.cancel();
 }
 
+export function requestAIText(prompt: string, settings: Settings, systemRules = "", cancellation?: AbortSignal) {
+  return requestAI(prompt, settings, [], undefined, cancellation, undefined, systemRules);
+}
+
 async function requestAI(prompt: string, settings: Settings, visuals: WorkContext["visuals"] = [], update?: (answer: string) => void, cancellation?: AbortSignal, audio?: { data: string; format: "wav" }, systemRules = "") {
   const deadline = AbortSignal.timeout(180_000);
   const signal = cancellation ? AbortSignal.any([deadline, cancellation]) : deadline;

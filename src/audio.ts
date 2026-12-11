@@ -65,6 +65,18 @@ export class Microphone {
     recorder.start(1000);
     this.recorder = recorder;
   }
+  startChunkedRecording(onChunk: (chunk: Blob) => void, onStop?: () => void) {
+    if (!this.stream || this.cancelled) throw new Error("麦克风未就绪。");
+    const recorder = new MediaRecorder(this.stream, { mimeType: "audio/webm;codecs=opus" });
+    recorder.ondataavailable = (event) => {
+      if (event.data.size) onChunk(event.data);
+    };
+    recorder.onstop = () => {
+      onStop?.();
+    };
+    recorder.start(2000);
+    this.recorder = recorder;
+  }
   stop() {
     if (this.recorder && this.recorder.state !== "inactive") this.recorder.stop();
     this.cancelled = true;

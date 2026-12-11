@@ -16,7 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import { serviceError } from "./translation.js";
 import { sonioxConfig, sonioxContext, SonioxTurns, type SonioxResponse } from "./soniox.js";
-import type { AIModelQuery, Settings, SettingsStatus, SessionEvent, TranslationMode, WorkIndexStatus, WorkAnswer } from "./types.js";
+import type { AIModelQuery, Settings, SettingsStatus, SessionEvent, TranslationMode, WorkIndexStatus, WorkAnswer, VerifyRequest, VerifyFollowUpRequest } from "./types.js";
 import { createVoiceprint, createVoiceprintFromClips, identifyVoice, prepareSpeakerModel, SpeakerAudio, type Voiceprint } from "./speaker.js";
 import { WorkIndex } from "./work-context.js";
 import { analyzeWorkContext, LOCAL_MODEL, localModelStatus } from "./ollama.js";
@@ -24,6 +24,17 @@ import { analyzeConversation, askWorkQuestion, listAIModels, summarizeMeeting, r
 import { endTrialLease, requestTrialLease, type TrialLease } from "./trial.js";
 import { mergeRecordingGlossary, RecordedMeeting, speakerSampleWav } from "./recording-review.js";
 import { readRecordingPcm, transcribeRecording } from "./work-files.js";
+import { verifyUtterance, followUpVerification } from "./verify.js";
+import {
+  abortActivePureRecordings,
+  appendPureRecordingChunk,
+  generatePureRecordingMinutes,
+  listPureRecordings,
+  planPureRecordingMinutes,
+  readPureRecordingAudio,
+  startPureRecording,
+  stopPureRecording,
+} from "./pure-recording.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let window: BrowserWindow;
@@ -38,6 +49,7 @@ app.on("second-instance", () => {
 let settings: Settings = {
   sonioxKey: "", role: "", terms: "", aiProvider: "ollama",
   aiBaseUrl: "http://127.0.0.1:11434/v1", aiModel: "qwen3.8:27b", aiApiKey: "",
+  searchProvider: "auto", searchApiKey: "", ourRole: "",
 };
 let socket: WebSocket | undefined;
 let keepAlive: ReturnType<typeof setInterval> | undefined;
@@ -229,6 +241,9 @@ const status = (): SettingsStatus => ({
   aiBaseUrl: settings.aiBaseUrl,
   aiModel: settings.aiModel,
   aiApiKey: !!settings.aiApiKey,
+  searchProvider: settings.searchProvider ?? "auto",
+  searchApiKey: !!settings.searchApiKey,
+  ourRole: settings.ourRole ?? "",
 });
 function publishWorkIndex() {
   workIndexRevision++;
@@ -671,6 +686,70 @@ void app.whenReady().then(async () => {
     mkdirSync(recordsPath(), { recursive: true, mode: 0o700 });
     return shell.openPath(recordsPath());
   });
+  handle("records:open-folder", (folderPath: unknown) => {
+    if (typeof folderPath !== "string" || !folderPath.trim()) throw new Error("目录路径无效。");
+    const root = path.resolve(recordsPath());
+    const target = path.resolve(folderPath);
+    if (target !== root && !target.startsWith(root + path.sep)) throw new Error("只能打开本地记录目录下的文件夹。");
+    return shell.openPath(target);
+  });
+  handle("external:open", async (rawUrl: unknown) => {
+    if (typeof rawUrl !== "string") throw new Error("链接无效。");
+    let parsed: URL;
+    try { parsed = new URL(rawUrl); } catch { throw new Error("链接格式无效。"); }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("仅支持打开 HTTP/HTTPS 外部链接。");
+    await shell.openExternal(parsed.href);
+  });
+  handle("verify:utterance", async (input: unknown) => {
+    const req = input as VerifyRequest;
+    if (!req || typeof req.original !== "string" || !req.original.trim() || req.original.length > 4000) {
+      throw new Error("需要有效的字幕原句才能查证。");
+    }
+    ensureAIConfigured();
+    return verifyUtterance(req, settings);
+  });
+  handle("verify:follow-up", async (input: unknown) => {
+    const req = input as VerifyFollowUpRequest;
+    if (!req || !req.card || typeof req.question !== "string" || !req.question.trim() || req.question.length > 2000) {
+      throw new Error("请输入 1–2000 字的追问内容。");
+    }
+    ensureAIConfigured();
+    return followUpVerification(req, settings);
+  });
+  handle("pure-recording:start", () => startPureRecording(recordsPath()));
+  handle("pure-recording:chunk", async (id: unknown, data: unknown) => {
+    if (typeof id !== "string" || !(data instanceof ArrayBuffer) || data.byteLength > 32 * 1024 * 1024) {
+      throw new Error("录音分片无效。");
+    }
+    await appendPureRecordingChunk(id, data);
+  });
+  handle("pure-recording:stop", async (id: unknown, durationSec: unknown) => {
+    if (typeof id !== "string" || typeof durationSec !== "number" || !Number.isFinite(durationSec)) {
+      throw new Error("结束录音参数无效。");
+    }
+    return stopPureRecording(id, durationSec);
+  });
+  handle("pure-recording:list", () => listPureRecordings(recordsPath()));
+  handle("pure-recording:audio", async (id: unknown) => {
+    if (typeof id !== "string" || !id) throw new Error("录音 ID 无效。");
+    return readPureRecordingAudio(recordsPath(), id);
+  });
+  handle("pure-recording:minutes-plan", async (id: unknown) => {
+    if (typeof id !== "string" || !id) throw new Error("录音 ID 无效。");
+    return planPureRecordingMinutes(settings);
+  });
+  handle("pure-recording:generate-minutes", async (id: unknown, allowCloudUpload: unknown) => {
+    if (typeof id !== "string" || !id) throw new Error("录音 ID 无效。");
+    ensureAIConfigured();
+    return generatePureRecordingMinutes(
+      recordsPath(),
+      id,
+      settings,
+      path.join(app.getPath("userData"), "work-speech-model"),
+      allowCloudUpload === true,
+      (stage, message) => emit({ type: "pure-minutes-progress", recordingId: id, stage, message }),
+    );
+  });
   handle("recording:archive", async (data: unknown, sessionId: unknown) => {
     if (!(data instanceof ArrayBuffer) || !data.byteLength || data.byteLength > 256 * 1024 * 1024)
       throw new Error("录音文件无效或超过 256 MB。");
@@ -861,10 +940,18 @@ void app.whenReady().then(async () => {
       if (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "localhost"].includes(url.hostname)))
         throw new Error("云端 AI API 必须使用 HTTPS。");
     }
-    const next = { sonioxKey: input.sonioxKey.trim() || settings.sonioxKey,
+    const searchProvider = input.searchProvider && ["auto", "tavily", "brave", "serper"].includes(input.searchProvider)
+      ? input.searchProvider
+      : (settings.searchProvider ?? "auto");
+    const ourRole = typeof input.ourRole === "string" ? input.ourRole.trim().slice(0, 1000) : (settings.ourRole ?? "");
+    const searchApiKey = typeof input.searchApiKey === "string" && input.searchApiKey.trim()
+      ? input.searchApiKey.trim()
+      : (settings.searchApiKey ?? "");
+    const next: Settings = { sonioxKey: input.sonioxKey.trim() || settings.sonioxKey,
       role: input.role.trim(), terms: input.terms.trim(), aiProvider: input.aiProvider,
       aiBaseUrl: baseUrl || settings.aiBaseUrl, aiModel: input.aiModel.trim() || settings.aiModel,
-      aiApiKey: input.aiApiKey.trim() || settings.aiApiKey };
+      aiApiKey: input.aiApiKey.trim() || settings.aiApiKey,
+      searchProvider, searchApiKey, ourRole };
     await writeFile(
       settingsPath(),
       safeStorage.encryptString(JSON.stringify(next)),
@@ -915,6 +1002,7 @@ void app.whenReady().then(async () => {
   });
   app.on("window-all-closed", () => app.quit());
   app.on("before-quit", () => {
+    void abortActivePureRecordings();
     for (const review of recordingReviews.values()) review.controller?.abort();
     workSource?.controller.abort(); workSource?.watcher?.close(); clearTimeout(workSource?.timer); stopSocket(); flushArchive();
   });

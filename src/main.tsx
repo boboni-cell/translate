@@ -17,8 +17,10 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Search,
   Settings2,
   ShieldCheck,
+  Square,
   Trash2,
   X,
   Volume2,
@@ -27,6 +29,8 @@ import {
 import type {
   DesktopAPI,
   SessionEvent,
+  SessionMode,
+  SearchProvider,
   SettingsStatus,
   WorkContext,
   WorkAnalysis,
@@ -36,6 +40,7 @@ import type {
   WorkIndexStatus,
   TranslationMode,
   RecordingReview,
+  PureRecordingEntry,
 } from "../electron/types";
 import { Microphone, microphoneError } from "./audio";
 import "./style.css";
@@ -45,6 +50,8 @@ import { professionCategories, professionPresets, professionTerms, professionTer
 import { applySkin, readSkin, saveSkin, skins, type SkinId } from "./themes";
 import { PixelBow, PixelHeart, PixelStar, LabClip, LabStamp, DoodleMascot } from "./cupid-art";
 import { RecordingReviewPanel } from "./recording-review";
+import { VerifyPanel, type VerifyCardItem } from "./verify";
+import { PureRecordingStudio } from "./pure-recording";
 declare global {
   interface Window {
     desktop?: DesktopAPI;
@@ -65,6 +72,7 @@ type Segment = {
 type State = "idle" | "connecting" | "listening" | "paused" | "error";
 const aiProviders = [
   { id: "ollama", name: "本地 Ollama / Qwen", baseUrl: "http://127.0.0.1:11434/v1", model: "qwen3.8:27b" },
+  { id: "upstage", name: "Upstage / Solar", baseUrl: "https://api.upstage.ai/v1", model: "solar-pro2" },
   { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "" },
   { id: "xai", name: "xAI / Grok", baseUrl: "https://api.x.ai/v1", model: "" },
   { id: "anthropic", name: "Anthropic / Claude", baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-5" },
@@ -167,6 +175,7 @@ function App() {
       window.removeEventListener("keydown", onKey);
     };
   }, [showSkins]);
+  const [sessionMode, setSessionMode] = useState<SessionMode>("live");
   const [sourceLanguage, setSourceLanguage] = useState<TranslationMode>("bilingual");
   const [state, setState] = useState<State>("idle");
   const [settings, setSettings] = useState<SettingsStatus>();
@@ -177,13 +186,27 @@ function App() {
   const [showWorkContext, setShowWorkContext] = useState(false);
   const assistant = useAnswerThread(api);
   const [showAssistant, setShowAssistant] = useState(false);
+  const [showVerify, setShowVerify] = useState(false);
+  const [rightTab, setRightTab] = useState<"verify" | "assistant">("verify");
+  const [verifyCards, setVerifyCards] = useState<VerifyCardItem[]>([]);
+  const [ourRole, setOurRole] = useState("");
+  const [highlightedTurnId, setHighlightedTurnId] = useState<string>("");
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [assistantLayout, setAssistantLayout] = useState(readAssistantLayout);
   const [askText, setAskText] = useState("");
   const [showRecordings, setShowRecordings] = useState(false);
   const [triggerMode, setTriggerMode] = useState<"manual" | "auto">("manual");
   const [turns, setTurns] = useState<MeetingTurn[]>([]);
-  const [meetingSummary, setMeetingSummary] = useState<{ mode: MeetingSummaryMode; result: MeetingSummary }>();
+  const [meetingSummary, setMeetingSummary] = useState<{ mode: MeetingSummaryMode; result: MeetingSummary; title?: string; transcript?: string }>();
   const [summarizing, setSummarizing] = useState<MeetingSummaryMode>();
+  const [pureRecording, setPureRecording] = useState(false);
+  const [pureSeconds, setPureSeconds] = useState(0);
+  const [pureEntries, setPureEntries] = useState<PureRecordingEntry[]>([]);
+  const [pureMinutesProgress, setPureMinutesProgress] = useState<Record<string, { stage: string; message: string }>>({});
+  const pureRecordingId = useRef<string | undefined>(undefined);
+  const pureRecordingRef = useRef(false);
+  const pureChunkQueue = useRef<Promise<void>>(Promise.resolve());
+  const pureStartTime = useRef(0);
   const answerButton = useRef<HTMLButtonElement>(null);
   const summaryRequest = useRef<symbol | undefined>(undefined);
   const seenTurn = useRef("");
@@ -212,6 +235,7 @@ function App() {
   const scroll = useRef<HTMLDivElement>(null);
   const receiving = useRef(false);
   const busy = state === "connecting" || state === "listening";
+  const anyActive = busy || pureRecording;
   const configured = settings?.soniox || settings?.trial;
   const modalOpen = showSettings || showAISettings || showHelp || showVoiceprint || showWorkContext || showRecordings || confirmClear;
   useEffect(() => {
@@ -220,7 +244,18 @@ function App() {
       setRecordingReviews((latest) => ({ ...Object.fromEntries(history.map(({ sessionId, review }) => [sessionId, review])), ...latest }));
     }).catch((err) => setError(microphoneError(err)));
   }, [showRecordings]);
-  const assistantVisible = showAssistant || !!meetingSummary;
+  useEffect(() => {
+    if (sessionMode === "record-only") {
+      void api?.pureRecordingList?.().then(setPureEntries).catch((err) => setError(microphoneError(err)));
+    }
+  }, [sessionMode, api]);
+  useEffect(() => {
+    if (!ourRole && (settings?.ourRole || settings?.role)) {
+      setOurRole(settings.ourRole || settings.role || "");
+    }
+  }, [settings?.ourRole, settings?.role]);
+  const assistantVisible = showVerify || showAssistant || !!meetingSummary;
+  const unseenVerifyCount = verifyCards.filter((card) => card.unseen).length;
   const dockControl = <button className="assistant-dock" onClick={() => setAssistantLayout((layout) =>
     ({ ...layout, dock: layout.dock === "right" ? "top" : "right" }))}>
     {assistantLayout.dock === "right" ? "移到上方" : "移到右侧"}
@@ -230,17 +265,18 @@ function App() {
     setSettings((previous) => previous && (previous.workIndexRevision ?? 0) > (value.workIndexRevision ?? 0)
       ? { ...value, workSource: previous.workSource, workIndex: previous.workIndex, workIndexRevision: previous.workIndexRevision }
       : value);
+    if (value.ourRole !== undefined && value.ourRole.trim()) setOurRole(value.ourRole);
   }
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
-      if ((recordEnabled && busy) || recordings.some((item) => !item.saved)) {
+      if ((recordEnabled && busy) || pureRecording || recordings.some((item) => !item.saved)) {
         event.preventDefault();
         event.returnValue = "";
       }
     };
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [recordEnabled, busy, recordings]);
+  }, [recordEnabled, busy, pureRecording, recordings]);
   async function saveRecording(id: string, blob: Blob) {
     if (!api) return;
     setSavingRecording(id);
@@ -291,6 +327,11 @@ function App() {
         setSpeakerError(true);
       } else if (event.type === "recording-review") {
         setRecordingReviews((previous) => ({ ...previous, [event.sessionId]: event.review }));
+      } else if (event.type === "pure-minutes-progress") {
+        setPureMinutesProgress((previous) => ({
+          ...previous,
+          [event.recordingId]: { stage: event.stage, message: event.message },
+        }));
       } else if (event.type === "turn") {
         setTurns((items) => {
           const index = items.findIndex((item) => item.id === event.id);
@@ -343,8 +384,13 @@ function App() {
     return () => clearInterval(timer);
   }, [state]);
   useEffect(() => {
+    if (!pureRecording) return;
+    const timer = setInterval(() => setPureSeconds((value) => value + 1), 1000);
+    return () => clearInterval(timer);
+  }, [pureRecording]);
+  useEffect(() => {
     const offline = () => {
-      if (microphone.current) {
+      if (microphone.current && !pureRecordingRef.current) {
         void pause();
         setError(
           "网络已断开，收音已暂停。恢复网络后点击继续；断开期间的语音不会补录。",
@@ -354,6 +400,72 @@ function App() {
     window.addEventListener("offline", offline);
     return () => window.removeEventListener("offline", offline);
   }, []);
+  async function startPureRecord() {
+    if (!api?.pureRecordingStart || !api?.pureRecordingChunk || !api?.pureRecordingStop) {
+      setError("请在桌面应用中使用纯录音模式。");
+      return;
+    }
+    if (!consent) {
+      setError("请先确认已告知参会人员正在进行本地录音。");
+      return;
+    }
+    setError("");
+    const mic = new Microphone(
+      () => {},
+      setLevel,
+      () => {
+        void stopPureRecord();
+        setError("麦克风已断开，本次纯录音已自动保存。");
+      },
+    );
+    microphone.current = mic;
+    try {
+      await mic.prepare(device);
+      await refreshDevices();
+      const started = await api.pureRecordingStart();
+      pureRecordingId.current = started.id;
+      pureRecordingRef.current = true;
+      pureStartTime.current = Date.now();
+      pureChunkQueue.current = Promise.resolve();
+      setPureSeconds(0);
+      setPureRecording(true);
+      mic.startChunkedRecording((blob) => {
+        const id = pureRecordingId.current;
+        if (!id) return;
+        pureChunkQueue.current = pureChunkQueue.current
+          .then(() => blob.arrayBuffer())
+          .then((buf) => api.pureRecordingChunk?.(id, buf))
+          .catch(() => setError("本地录音写入异常，请检查磁盘空间。"));
+      });
+      await mic.resume();
+    } catch (err) {
+      mic.stop();
+      microphone.current = null;
+      pureRecordingRef.current = false;
+      pureRecordingId.current = undefined;
+      setPureRecording(false);
+      setError(microphoneError(err));
+    }
+  }
+  async function stopPureRecord() {
+    const id = pureRecordingId.current;
+    const elapsed = pureStartTime.current ? (Date.now() - pureStartTime.current) / 1000 : pureSeconds;
+    microphone.current?.stop();
+    microphone.current = null;
+    pureRecordingRef.current = false;
+    setPureRecording(false);
+    setLevel(0);
+    if (!id || !api?.pureRecordingStop) return;
+    pureRecordingId.current = undefined;
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await pureChunkQueue.current;
+      const saved = await api.pureRecordingStop(id, elapsed);
+      setPureEntries((items) => [saved, ...items.filter((item) => item.id !== saved.id)]);
+    } catch (err) {
+      setError(microphoneError(err));
+    }
+  }
   async function pause() {
     generation.current++;
     receiving.current = false;
@@ -436,14 +548,143 @@ function App() {
     const transcript = lines.join("\n").slice(-5000);
     const translation = latestTurn?.translation ?? segments.at(-1)?.translation;
     setShowAssistant(true);
+    setRightTab("assistant");
     if (typed) setAskText("");
     void assistant.ask(latest, (id, history) => api.askConversation(transcript, latest, translation?.slice(-240), id, history));
+  }
+  async function runVerifyRequest(cardId: string, segment: Segment) {
+    if (!api?.verifyUtterance) {
+      setVerifyCards((items) => items.map((item) => item.id === cardId
+        ? { ...item, pending: false, error: "当前环境不支持查证服务。" } : item));
+      return;
+    }
+    const idx = captions.findIndex((item) => item.id === segment.id);
+    const contextLines = idx >= 0
+      ? captions.slice(Math.max(0, idx - 3), idx + 1).map((item) => `${item.original}${item.translation ? ` (${item.translation})` : ""}`).join("\n")
+      : "";
+    try {
+      const result = await api.verifyUtterance({
+        turnId: segment.id,
+        timestamp: segment.timestamp,
+        original: segment.original,
+        translation: segment.translation,
+        recentContext: contextLines,
+        ourRole: ourRole.trim() || settings?.ourRole || settings?.role || "",
+      });
+      setVerifyCards((items) => items.map((item) => item.id === cardId
+        ? { ...item, pending: false, error: undefined, result, unseen: true }
+        : item));
+    } catch (err) {
+      setVerifyCards((items) => items.map((item) => item.id === cardId
+        ? { ...item, pending: false, error: microphoneError(err) }
+        : item));
+    }
+  }
+  function verifySegment(segment: Segment) {
+    if (!api || !segment.original.trim()) return;
+    const cardId = crypto.randomUUID();
+    const shouldMarkUnseen = verifyCards.length > 0 || !showVerify || rightTab !== "verify";
+    const placeholder: VerifyCardItem = {
+      id: cardId,
+      turnId: segment.id,
+      timestamp: segment.timestamp,
+      triggerOriginal: segment.original,
+      triggerTranslation: segment.translation,
+      pending: true,
+      followUps: [],
+      unseen: shouldMarkUnseen,
+    };
+    setVerifyCards((items) => [...items, placeholder]);
+    if (!showVerify) {
+      setShowVerify(true);
+      setRightTab("verify");
+    }
+    void runVerifyRequest(cardId, segment);
+  }
+  function retryVerifyCard(card: VerifyCardItem) {
+    setVerifyCards((items) => items.map((item) => item.id === card.id
+      ? { ...item, pending: true, error: undefined } : item));
+    void runVerifyRequest(card.id, {
+      id: card.turnId,
+      original: card.triggerOriginal,
+      translation: card.triggerTranslation,
+      timestamp: card.timestamp,
+      confidence: 1,
+    });
+  }
+  async function followUpCard(cardId: string, question: string, forceSearch: boolean) {
+    if (!api?.followUpVerification) return;
+    const target = verifyCards.find((item) => item.id === cardId);
+    if (!target?.result) return;
+    const followId = crypto.randomUUID();
+    setVerifyCards((items) => items.map((item) => item.id === cardId
+      ? { ...item, followUps: [...item.followUps, { id: followId, question, pending: true }] }
+      : item));
+    try {
+      const response = await api.followUpVerification({
+        card: target.result,
+        question,
+        ourRole: ourRole.trim() || settings?.ourRole || settings?.role || "",
+        history: target.followUps
+          .filter((f) => !f.pending && !f.error && f.answerZh)
+          .map((f) => ({ question: f.question, answerZh: f.answerZh, answerKo: f.answerKo })),
+        forceSearch,
+      });
+      setVerifyCards((items) => items.map((item) => {
+        if (item.id !== cardId || !item.result) return item;
+        const existingUrls = new Set(item.result.sources.map((s) => s.url));
+        const mergedSources = [
+          ...item.result.sources,
+          ...response.addedSources.filter((s) => !existingUrls.has(s.url)),
+        ];
+        return {
+          ...item,
+          result: {
+            ...item.result,
+            sources: mergedSources,
+          },
+          followUps: item.followUps.map((f) => f.id === followId
+            ? {
+                ...f,
+                pending: false,
+                answerZh: response.answerZh,
+                answerKo: response.answerKo,
+                searchedAgain: response.searchedAgain,
+                addedCount: response.addedSources.length,
+              }
+            : f),
+        };
+      }));
+    } catch (err) {
+      setVerifyCards((items) => items.map((item) => item.id === cardId
+        ? {
+            ...item,
+            followUps: item.followUps.map((f) => f.id === followId
+              ? { ...f, pending: false, error: microphoneError(err) } : f),
+          }
+        : item));
+    }
+  }
+  function jumpToTurn(turnId: string) {
+    if (sessionMode !== "live") setSessionMode("live");
+    following.current = false;
+    setAutoScroll(false);
+    setHighlightedTurnId(turnId);
+    clearTimeout(highlightTimer.current);
+    highlightTimer.current = setTimeout(() => setHighlightedTurnId(""), 2400);
+    requestAnimationFrame(() => {
+      const row = scroll.current?.querySelector(`[data-turn-id="${CSS.escape(turnId)}"]`);
+      if (row instanceof HTMLElement) {
+        row.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
   }
   function closeAssistant() {
     queuedQuestion.current = undefined;
     setTriggerMode("manual");
     assistant.stop();
     setShowAssistant(false);
+    if (showVerify) setRightTab("verify");
   }
   async function requestMeetingSummary(mode: MeetingSummaryMode) {
     if (!api || summaryRequest.current || !hasTranscript) return;
@@ -497,6 +738,9 @@ function App() {
     summaryRequest.current = undefined;
     assistant.clear();
     setShowAssistant(false);
+    setShowVerify(false);
+    setVerifyCards([]);
+    setHighlightedTurnId("");
     queuedQuestion.current = undefined;
     seenTurn.current = "";
     setSummarizing(undefined);
@@ -534,29 +778,53 @@ function App() {
             <h1 className="sr-only">现场翻译</h1>
           </div>
           <span className="topbar-sep" aria-hidden="true" />
-          <div className="language-direction">
-            <label className="sr-only" htmlFor="direction">翻译方向</label>
-            <select id="direction" value={sourceLanguage}
-              onChange={async (event) => {
-                const next = event.target.value as TranslationMode;
-                await pause();
-                setSourceLanguage(next);
-              }}>
-              <option value="bilingual">中韩自动双向 · 中文 ⇄ 韩语</option>
-              <option value="zh">自动识别任意语言 → 中文</option>
-              <option value="ko">自动识别任意语言 → 한국어</option>
-              <option value="en">自动识别任意语言 → English</option>
-              <option value="ja">自动识别任意语言 → 日本語</option>
-            </select>
-            <ChevronDown className="select-chevron" size={13} aria-hidden="true" />
+          <div className="mode-switch" role="group" aria-label="工作模式">
+            <button
+              type="button"
+              className={sessionMode === "live" ? "active" : ""}
+              disabled={anyActive}
+              onClick={() => setSessionMode("live")}
+            >
+              实时听译
+            </button>
+            <button
+              type="button"
+              className={sessionMode === "record-only" ? "active" : ""}
+              disabled={anyActive}
+              onClick={() => setSessionMode("record-only")}
+            >
+              仅录音
+            </button>
           </div>
-          <div className={`status-pill ${state}`}>
+          {sessionMode === "live" && (
+            <div className="language-direction">
+              <label className="sr-only" htmlFor="direction">翻译方向</label>
+              <select id="direction" value={sourceLanguage}
+                onChange={async (event) => {
+                  const next = event.target.value as TranslationMode;
+                  await pause();
+                  setSourceLanguage(next);
+                }}>
+                <option value="bilingual">中韩自动双向 · 中文 ⇄ 韩语</option>
+                <option value="zh">自动识别任意语言 → 中文</option>
+                <option value="ko">自动识别任意语言 → 한국어</option>
+                <option value="en">自动识别任意语言 → English</option>
+                <option value="ja">自动识别任意语言 → 日本語</option>
+              </select>
+              <ChevronDown className="select-chevron" size={13} aria-hidden="true" />
+            </div>
+          )}
+          <div className={`status-pill ${sessionMode === "record-only" ? (pureRecording ? "listening" : "idle") : state}`}>
             <span className="status-dot" />
-            <span>{labels[state]}</span>
+            <span>
+              {sessionMode === "record-only"
+                ? (pureRecording ? "本地录音中" : "仅录音待命")
+                : labels[state]}
+            </span>
           </div>
           <span className="timer" aria-label="本次计时">
-            {String(Math.floor(seconds / 60)).padStart(2, "0")}:
-            {String(seconds % 60).padStart(2, "0")}
+            {String(Math.floor((sessionMode === "record-only" ? pureSeconds : seconds) / 60)).padStart(2, "0")}:
+            {String((sessionMode === "record-only" ? pureSeconds : seconds) % 60).padStart(2, "0")}
           </span>
         </div>
         <nav className="topbar-nav" aria-label="工具与设置">
@@ -667,6 +935,19 @@ function App() {
               </>
             )}
             {skin === "lab-log" && <LabClip className="lab-clip-ornament" />}
+            {sessionMode === "record-only" ? (
+              <PureRecordingStudio
+                api={api}
+                recording={pureRecording}
+                seconds={pureSeconds}
+                level={level}
+                entries={pureEntries}
+                progressById={pureMinutesProgress}
+                onEntriesChange={setPureEntries}
+                onViewSummary={(result, title, transcript) => setMeetingSummary({ mode: "final", result, title, transcript })}
+              />
+            ) : (
+            <>
             <div className="column-head">
               <div className="column-title">
                 <span className={`column-dot ${state === "listening" ? "live" : ""}`} />
@@ -690,9 +971,26 @@ function App() {
                   <BrainCircuit size={14} />
                   <span>帮我回答</span>
                 </button>
+                <button className={`tool-btn${showVerify ? " active" : ""}`} aria-expanded={showVerify} disabled={!api} onClick={() => {
+                  if (showVerify && rightTab === "verify") {
+                    setShowVerify(false);
+                    if (showAssistant) setRightTab("assistant");
+                  } else {
+                    setShowVerify(true);
+                    setRightTab("verify");
+                  }
+                }}>
+                  <Search size={13} />
+                  <span>查证栏</span>
+                  {verifyCards.length > 0 && (
+                    <span className={`tool-badge${unseenVerifyCount > 0 ? " unseen" : ""}`}>
+                      {unseenVerifyCount > 0 ? `+${unseenVerifyCount}` : verifyCards.length}
+                    </span>
+                  )}
+                </button>
                 <button className={`tool-btn${showAssistant ? " active" : ""}`} aria-expanded={showAssistant} disabled={!api} onClick={() => {
-                  if (showAssistant) closeAssistant();
-                  else { setShowAssistant(true); void api?.warmAnswer?.().catch(() => {}); }
+                  if (showAssistant && (!showVerify || rightTab === "assistant")) closeAssistant();
+                  else { setShowAssistant(true); setRightTab("assistant"); void api?.warmAnswer?.().catch(() => {}); }
                 }}>AI 建议</button>
                 <span className="divider" aria-hidden="true" />
                 <button className="tool-btn" disabled={!api || !hasTranscript || !!summarizing} onClick={() => void requestMeetingSummary("live")}>
@@ -762,8 +1060,14 @@ function App() {
                 </div>
               ) : (
                 <div className="transcript-list">
-                  {captions.map((segment) => (
-                    <div className="transcript-row" key={segment.id}>
+                  {captions.map((segment) => {
+                    const linkedCard = verifyCards.find((card) => card.turnId === segment.id);
+                    return (
+                    <div
+                      className={`transcript-row${highlightedTurnId === segment.id ? " is-highlighted" : ""}`}
+                      key={segment.id}
+                      data-turn-id={segment.id}
+                    >
                       <div className="original">
                         <div className="segment-meta">
                           <span className="lang-tag">
@@ -781,6 +1085,17 @@ function App() {
                           {segment.confidence < 0.8 && (
                             <span className="uncertain">识别待确认</span>
                           )}
+                          {api && segment.original.trim() && (
+                            <button
+                              type="button"
+                              className={`verify-trigger-btn${linkedCard ? " has-card" : ""}`}
+                              title="查证这句话涉及的政策、价格或知识"
+                              onClick={() => verifySegment(segment)}
+                            >
+                              <Search size={11} />
+                              <span>{linkedCard ? "再查这句" : "查这句"}</span>
+                            </button>
+                          )}
                         </div>
                         <p lang={segment.sourceLanguage}>{segment.original}</p>
                       </div>
@@ -795,7 +1110,8 @@ function App() {
                         )}
                       </div>
                     </div>
-                  ))}
+                  );
+                  })}
                   {interim && (
                     <div className="transcript-row interim">
                       <div className="original">
@@ -835,6 +1151,8 @@ function App() {
                 {autoScroll ? "跟随最新" : "回到最新"}
               </button>
             </div>
+            </>
+            )}
           </div>
           {assistantVisible && <AssistantDivider dock={assistantLayout.dock} size={assistantLayout[assistantLayout.dock]}
             resize={(size) => setAssistantLayout((layout) => {
@@ -842,7 +1160,62 @@ function App() {
               return next === layout[layout.dock] ? layout : { ...layout, [layout.dock]: next };
             })} />}
           {assistantVisible && <aside id="assistant-panel" className="assistant-pane" aria-label="AI 建议">
-            {showAssistant && <>
+            {showVerify && showAssistant && (
+              <div className="pane-tabs" role="tablist" aria-label="右侧栏切换">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightTab === "verify"}
+                  className={rightTab === "verify" ? "active" : ""}
+                  onClick={() => setRightTab("verify")}
+                >
+                  <Search size={13} />
+                  <span>查证栏</span>
+                  {verifyCards.length > 0 && <span className="tool-badge">{verifyCards.length}</span>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightTab === "assistant"}
+                  className={rightTab === "assistant" ? "active" : ""}
+                  onClick={() => setRightTab("assistant")}
+                >
+                  <BrainCircuit size={13} />
+                  <span>AI 建议</span>
+                </button>
+              </div>
+            )}
+            {showVerify && (!showAssistant || rightTab === "verify") && <>
+              <div className="assistant-heading">
+                <span><Search size={15} /> 查证栏 · 中韩双语</span>
+                <div className="assistant-heading-actions">
+                  {dockControl}
+                  <button
+                    aria-label="关闭查证栏"
+                    className="icon-button"
+                    onClick={() => {
+                      setShowVerify(false);
+                      if (showAssistant) setRightTab("assistant");
+                    }}
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+              </div>
+              <VerifyPanel
+                api={api}
+                cards={verifyCards}
+                ourRole={ourRole}
+                onChangeOurRole={setOurRole}
+                onJumpToTurn={jumpToTurn}
+                onFollowUp={followUpCard}
+                onRetry={retryVerifyCard}
+                onMarkAllSeen={() => setVerifyCards((items) => items.map((item) => item.unseen ? { ...item, unseen: false } : item))}
+                onToggleFollowUp={(cardId) => setVerifyCards((items) => items.map((item) => item.id === cardId
+                  ? { ...item, followUpOpen: !item.followUpOpen } : item))}
+              />
+            </>}
+            {showAssistant && (!showVerify || rightTab === "assistant") && <>
               <div className="assistant-heading">
                 <span><BrainCircuit size={15} /> AI 建议 · 中韩双语</span>
                 <div className="assistant-heading-actions">
@@ -864,9 +1237,9 @@ function App() {
             </>}
             {meetingSummary && <section className="meeting-summary" aria-label="会议总结">
               <div className="assistant-heading">
-                <span><FileText size={15} /> {meetingSummary.mode === "live" ? "会中总结" : "会后纪要"}</span>
+                <span><FileText size={15} /> {meetingSummary.title ?? (meetingSummary.mode === "live" ? "会中总结" : "会后纪要")}</span>
                 <div className="assistant-heading-actions">
-                  {!showAssistant && dockControl}
+                  {!showAssistant && !showVerify && dockControl}
                   <button className="icon-button" aria-label="关闭会议总结" onClick={() => setMeetingSummary(undefined)}><X size={16} /></button>
                 </div>
               </div>
@@ -874,6 +1247,12 @@ function App() {
                 {meetingSummary.result.sections.map(({ title, items }) => <section key={title}>
                   <h3>{title}</h3>{items.length ? <ul>{items.map((item, index) => <li key={index}>{item}</li>)}</ul> : <p>暂无</p>}
                 </section>)}
+                {meetingSummary.transcript && (
+                  <details className="summary-transcript-details">
+                    <summary>查看本机转写原文</summary>
+                    <pre>{meetingSummary.transcript}</pre>
+                  </details>
+                )}
               </div>
             </section>}
           </aside>}
@@ -890,7 +1269,7 @@ function App() {
                   <select
                     id="microphone"
                     value={device}
-                    disabled={busy}
+                    disabled={anyActive}
                     onChange={(e) => setDevice(e.target.value)}
                   >
                     <option value="">系统默认麦克风</option>
@@ -907,7 +1286,7 @@ function App() {
               </div>
               <button
                 className="icon-button"
-                disabled={busy}
+                disabled={anyActive}
                 aria-label="刷新麦克风"
                 title="刷新麦克风列表"
                 onClick={() => void refreshDevices()}
@@ -924,50 +1303,73 @@ function App() {
               </div>
             </div>
             <section className="recording-panel" aria-label="本地录音">
-              <label className={`record-toggle${recordEnabled ? " enabled" : ""}`}>
-                <input type="checkbox" checked={recordEnabled} disabled={busy}
-                  onChange={(event) => setRecordEnabled(event.target.checked)} />
-                <span>同时录音（本地）</span>
-              </label>
-              {recordEnabled && state === "listening" && (
-                <span className="recording-live">● 正在录音</span>
+              {sessionMode === "live" ? <>
+                <label className={`record-toggle${recordEnabled ? " enabled" : ""}`}>
+                  <input type="checkbox" checked={recordEnabled} disabled={busy}
+                    onChange={(event) => setRecordEnabled(event.target.checked)} />
+                  <span>同时录音（本地）</span>
+                </label>
+                {recordEnabled && state === "listening" && (
+                  <span className="recording-live">● 正在录音</span>
+                )}
+                <button className="dock-link" onClick={() => setShowRecordings(true)}>
+                  录音列表{recordings.length ? `（${recordings.length}）` : ""}
+                </button>
+              </> : (
+                <span className={pureRecording ? "recording-live" : "pure-dock-note"}>
+                  {pureRecording ? "● 本地直存中（不联网）" : "仅存本地音频 · 会后可生成纪要"}
+                </span>
               )}
-              <button className="dock-link" onClick={() => setShowRecordings(true)}>
-                录音列表{recordings.length ? `（${recordings.length}）` : ""}
-              </button>
               <button className="dock-link" onClick={() => void api?.openRecords().then((message) => { if (message) setError(message); }).catch(() => setError("无法打开记录文件夹。"))}>
                 打开本地记录
               </button>
             </section>
-            <button
-              className={`start-button ${busy ? "pause-button" : ""}`}
-              disabled={!api}
-              onClick={() => void (busy ? pause() : start())}
-            >
-              {busy ? (
-                <Pause size={15} />
-              ) : (
-                <Play size={15} fill="currentColor" />
-              )}
-              {state === "connecting"
-                ? "取消连接"
-                : state === "listening"
-                  ? "暂停翻译"
-                  : state === "paused" || state === "error"
-                    ? "继续翻译"
-                    : "开始翻译"}
-            </button>
+            {sessionMode === "record-only" ? (
+              <button
+                className={`start-button ${pureRecording ? "pause-button" : ""}`}
+                disabled={!api}
+                onClick={() => void (pureRecording ? stopPureRecord() : startPureRecord())}
+              >
+                {pureRecording ? (
+                  <Square size={14} fill="currentColor" />
+                ) : (
+                  <Mic size={15} />
+                )}
+                {pureRecording ? "结束录音" : "开始录音"}
+              </button>
+            ) : (
+              <button
+                className={`start-button ${busy ? "pause-button" : ""}`}
+                disabled={!api}
+                onClick={() => void (busy ? pause() : start())}
+              >
+                {busy ? (
+                  <Pause size={15} />
+                ) : (
+                  <Play size={15} fill="currentColor" />
+                )}
+                {state === "connecting"
+                  ? "取消连接"
+                  : state === "listening"
+                    ? "暂停翻译"
+                    : state === "paused" || state === "error"
+                      ? "继续翻译"
+                      : "开始翻译"}
+              </button>
+            )}
           </div>
           <div className="consent-line">
             <label>
               <input
                 type="checkbox"
                 checked={consent}
-                disabled={busy}
+                disabled={anyActive}
                 onChange={(e) => setConsent(e.target.checked)}
               />
               <span>
-                我已获得对方对云端翻译处理及开启本地录音（若启用）的同意。
+                {sessionMode === "record-only"
+                  ? "我已告知参会人员正在进行本地录音（仅存本机，不实时转写或上传云端）。"
+                  : "我已获得对方对云端翻译处理及开启本地录音（若启用）的同意。"}
               </span>
             </label>
           </div>
@@ -1415,6 +1817,9 @@ function SettingsDialog({
   const [aiBaseUrl, setAiBaseUrl] = useState(settings?.aiBaseUrl ?? "http://127.0.0.1:11434/v1");
   const [aiModel, setAiModel] = useState(settings?.aiModel ?? "qwen3.8:27b");
   const [aiApiKey, setAiApiKey] = useState("");
+  const [searchProvider, setSearchProvider] = useState<SearchProvider>(settings?.searchProvider ?? "auto");
+  const [searchApiKey, setSearchApiKey] = useState("");
+  const [ourRole, setOurRole] = useState(settings?.ourRole ?? "");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [aiVendor, setAiVendor] = useState(() => settings?.aiProvider === "ollama" ? "ollama" :
@@ -1426,9 +1831,11 @@ function SettingsDialog({
     setAiProvider(settings?.aiProvider ?? "ollama");
     setAiBaseUrl(settings?.aiBaseUrl ?? "http://127.0.0.1:11434/v1");
     setAiModel(settings?.aiModel ?? "qwen3.8:27b");
+    setSearchProvider(settings?.searchProvider ?? "auto");
+    setOurRole(settings?.ourRole ?? "");
     setAiVendor(settings?.aiProvider === "ollama" ? "ollama" :
       aiProviders.find((provider) => provider.id !== "ollama" && provider.id !== "custom" && provider.baseUrl === settings?.aiBaseUrl)?.id ?? "custom");
-  }, [settings?.role, settings?.terms, settings?.aiProvider, settings?.aiBaseUrl, settings?.aiModel]);
+  }, [settings?.role, settings?.terms, settings?.aiProvider, settings?.aiBaseUrl, settings?.aiModel, settings?.searchProvider, settings?.ourRole]);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const activeProfession = professionPresets.find((item) => item.id === profession);
@@ -1439,7 +1846,7 @@ function SettingsDialog({
     setSaving(true);
     setError("");
     try {
-      saved(await api.saveSettings({ sonioxKey, role, terms, aiProvider, aiBaseUrl, aiModel, aiApiKey }));
+      saved(await api.saveSettings({ sonioxKey, role, terms, aiProvider, aiBaseUrl, aiModel, aiApiKey, searchProvider, searchApiKey, ourRole }));
     } catch (err) {
       setError(microphoneError(err));
     } finally {
@@ -1554,7 +1961,25 @@ function SettingsDialog({
               placeholder={settings?.aiApiKey ? "留空保留已保存的密钥" : "API 密钥"}
               value={aiApiKey} onChange={(event) => setAiApiKey(event.target.value)} disabled={busy} />
           </>}
-          <p className="modal-note">选择云端 API 时，提问所需的工作记录片段会发送给该服务。</p>
+          <label className="field-label" htmlFor="search-provider">查证联网搜索源（可选）</label>
+          <select id="search-provider" value={searchProvider}
+            onChange={(event) => setSearchProvider(event.target.value as SearchProvider)} disabled={busy}>
+            <option value="auto">自动（内置网页搜索 / 已配密钥优先）</option>
+            <option value="tavily">Tavily Search API</option>
+            <option value="brave">Brave Search API</option>
+            <option value="serper">Serper (Google Search API)</option>
+          </select>
+          <label className="field-label" htmlFor="search-api-key">
+            搜索 API Key（可选） {settings?.searchApiKey && <span><Check size={12} />已保存</span>}
+          </label>
+          <input id="search-api-key" type="password" autoComplete="off"
+            placeholder={settings?.searchApiKey ? "留空保留已保存的搜索密钥" : "留空将自动使用内置公开网页搜索"}
+            value={searchApiKey} onChange={(event) => setSearchApiKey(event.target.value)} disabled={busy} />
+          <label className="field-label" htmlFor="our-role">我方角色与职责边界（查证建议用，可选）</label>
+          <input id="our-role" maxLength={1000} value={ourRole}
+            placeholder="例如：中方品牌方，仅负责内容与供货，不负责韩国清关与本地税务"
+            onChange={(event) => setOurRole(event.target.value)} disabled={busy} />
+          <p className="modal-note">选择云端 API 时，提问所需的工作记录片段会发送给该服务；联网查证只发送提炼后的必要关键词。</p>
           <p className="modal-note">
             <ShieldCheck size={14} />
             密钥由系统安全存储加密，不会写入代码或字幕。

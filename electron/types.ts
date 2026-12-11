@@ -1,8 +1,103 @@
 export type AIProvider = "ollama" | "compatible" | "anthropic";
+export type SearchProvider = "auto" | "tavily" | "brave" | "serper";
 export type TranslationMode = "bilingual" | "zh" | "ko" | "en" | "ja";
+export type SessionMode = "live" | "record-only";
 export interface Settings {
   sonioxKey: string; role: string; terms: string;
   aiProvider: AIProvider; aiBaseUrl: string; aiModel: string; aiApiKey: string;
+  searchProvider?: SearchProvider; searchApiKey?: string; ourRole?: string;
+}
+export type VerifyCategory = "policy" | "price" | "knowledge" | "other";
+export type VerifyStatus = "verified" | "unverified" | "needs_confirm" | "conflict";
+export interface VerifySource {
+  title: string;
+  url: string;
+  domain: string;
+  snippet: string;
+  official: boolean;
+  fetchedAt: number;
+}
+export interface VerifyPriceInfo {
+  amount?: string;
+  currency?: string;
+  region?: string;
+  spec?: string;
+  date?: string;
+  taxCondition?: string;
+  verbalMention?: string;
+}
+export interface VerifyCardResult {
+  id: string;
+  turnId: string;
+  timestamp: number;
+  triggerOriginal: string;
+  triggerTranslation?: string;
+  category: VerifyCategory;
+  status: VerifyStatus;
+  tags: string[];
+  searchQueries: string[];
+  conclusionZh: string;
+  conclusionKo: string;
+  impactZh: string;
+  impactKo: string;
+  adviceZh: string;
+  adviceKo: string;
+  priceInfo?: VerifyPriceInfo;
+  effectiveDate?: string;
+  scope?: string;
+  sources: VerifySource[];
+  model: string;
+  createdAt: number;
+}
+export interface VerifyRequest {
+  turnId: string;
+  timestamp: number;
+  original: string;
+  translation?: string;
+  recentContext?: string;
+  ourRole?: string;
+}
+export interface VerifyFollowUpEntry {
+  question: string;
+  answerZh?: string;
+  answerKo?: string;
+}
+export interface VerifyFollowUpRequest {
+  card: VerifyCardResult;
+  question: string;
+  ourRole?: string;
+  history?: VerifyFollowUpEntry[];
+  forceSearch?: boolean;
+}
+export interface VerifyFollowUpResponse {
+  answerZh: string;
+  answerKo: string;
+  searchedAgain: boolean;
+  searchQueries: string[];
+  addedSources: VerifySource[];
+  model: string;
+}
+export interface PureRecordingEntry {
+  id: string;
+  createdAt: number;
+  durationSec: number;
+  sizeBytes: number;
+  folderPath: string;
+  audioPath: string;
+  summaryPath?: string;
+  transcriptPath?: string;
+  transcript?: string;
+  summary?: MeetingSummary;
+  summaryModel?: string;
+  summaryCreatedAt?: number;
+}
+export interface PureRecordingMinutesPlan {
+  localTranscriptionAvailable: boolean;
+  willUploadAudio: boolean;
+  willUploadTranscript: boolean;
+  modelName: string;
+  provider: AIProvider;
+  notice: string;
 }
 export interface WorkSection { title: string; content: string; }
 export interface WorkContext { folder: string; source: string; modifiedAt: number; sections: WorkSection[]; recentSources: string[]; visuals?: { source: string; mimeType: "image/jpeg"; data: string }[]; }
@@ -28,6 +123,7 @@ export interface RecordingReview {
 export interface SettingsStatus {
   soniox: boolean; trial?: boolean; secureStorage: boolean; role: string; terms: string; voiceprint: boolean; workSource?: string; workIndex?: WorkIndexStatus; workIndexRevision?: number;
   aiProvider: AIProvider; aiBaseUrl: string; aiModel: string; aiApiKey: boolean;
+  searchProvider?: SearchProvider; searchApiKey?: boolean; ourRole?: string;
 }
 export type SessionEvent =
   | {
@@ -42,6 +138,7 @@ export type SessionEvent =
   | { type: "recording-review"; sessionId: string; review: RecordingReview }
   | { type: "answer-progress"; requestId: string; answer: WorkAnswer }
   | { type: "work-index"; folder: string; revision: number; index?: WorkIndexStatus }
+  | { type: "pure-minutes-progress"; recordingId: string; stage: "transcribing" | "summarizing" | "done" | "error"; message: string }
   | {
       type: "segment";
       id: string;
@@ -58,6 +155,8 @@ export interface DesktopAPI {
   openEnvFile: () => Promise<string>;
   start: (sampleRate: number, consent: boolean, mode?: TranslationMode, recording?: boolean) => Promise<string>;
   openRecords: () => Promise<string>;
+  openFolderPath?: (folderPath: string) => Promise<string>;
+  openExternalUrl?: (url: string) => Promise<void>;
   archiveRecording: (data: ArrayBuffer, sessionId?: string) => Promise<string>;
   recordingHistory: () => Promise<{ sessionId: string; timestamp: number; review: RecordingReview }[]>;
   speakerSample: (sessionId: string, number: string, index: number) => Promise<ArrayBuffer>;
@@ -81,6 +180,15 @@ export interface DesktopAPI {
   cancelAnswer: (requestId: string) => Promise<void>;
   summarizeMeeting: (transcript: string, mode: MeetingSummaryMode) => Promise<MeetingSummary>;
   listAIModels: (query: AIModelQuery) => Promise<string[]>;
+  verifyUtterance?: (input: VerifyRequest) => Promise<VerifyCardResult>;
+  followUpVerification?: (input: VerifyFollowUpRequest) => Promise<VerifyFollowUpResponse>;
+  pureRecordingStart?: () => Promise<{ id: string; folderPath: string; audioPath: string }>;
+  pureRecordingChunk?: (id: string, chunk: ArrayBuffer) => Promise<void>;
+  pureRecordingStop?: (id: string, durationSec: number) => Promise<PureRecordingEntry>;
+  pureRecordingList?: () => Promise<PureRecordingEntry[]>;
+  pureRecordingAudio?: (id: string) => Promise<ArrayBuffer>;
+  pureRecordingMinutesPlan?: (id: string) => Promise<PureRecordingMinutesPlan>;
+  pureRecordingGenerateMinutes?: (id: string, allowCloudUpload: boolean) => Promise<PureRecordingEntry>;
   audio: (frame: ArrayBuffer) => void;
   pause: () => Promise<void>;
   clear: () => Promise<void>;

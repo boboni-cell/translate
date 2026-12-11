@@ -660,3 +660,146 @@ test("the fullscreen workspace follows the viewport width on large displays", as
   expect(windowed.width).toBeGreaterThan(1240 - 64);
   await expect(page.getByRole("button", { name: "开始翻译", exact: true })).toBeInViewport();
 });
+
+
+test("verification cards support bilingual output, timestamp jump, inline follow-up, and pure recording minutes flow", async ({ page }) => {
+  await page.addInitScript(() => {
+    let listener: (event: unknown) => void;
+    const pureRecordings = [{
+      id: "rec-1",
+      createdAt: Date.now() - 60000,
+      durationSec: 125,
+      sizeBytes: 204800,
+      folderPath: "/tmp/pure-rec-1",
+      audioPath: "/tmp/pure-rec-1/recording.webm",
+    }];
+    Object.assign(window, {
+      testEmit: (event: unknown) => listener(event),
+      desktop: {
+        settings: async () => ({
+          soniox: true,
+          secureStorage: true,
+          aiProvider: "compatible",
+          aiBaseUrl: "https://api.upstage.ai/v1",
+          aiModel: "solar-pro2",
+          aiApiKey: true,
+          ourRole: "中方运营团队，不负责韩国本地清关",
+        }),
+        onEvent: (fn: typeof listener) => { listener = fn; return () => {}; },
+        verifyUtterance: async (req: { turnId: string; timestamp: number; original: string; translation?: string }) => ({
+          id: "card-1",
+          turnId: req.turnId,
+          timestamp: req.timestamp,
+          triggerOriginal: req.original,
+          triggerTranslation: req.translation,
+          category: "policy",
+          status: "verified",
+          tags: ["政策", "官方已核实"],
+          searchQueries: ["한국 화장품 수입 통관 식약처"],
+          conclusionZh: "进口化妆品需完成韩国食药处标准通关预审。",
+          conclusionKo: "수입 화장품은 식약처 표준통관예정보고 절차가 필요합니다.",
+          impactZh: "需提前配合韩方进口商准备成分与检测文件。",
+          impactKo: "한국 수입사와 사전에 성분표 및 시험성적서를 준비해야 합니다.",
+          adviceZh: "建议确认由韩方进口责任主体提交申报。",
+          adviceKo: "한국 측 수입 책임 주체가 신고를 진행하는지 확인하시는 것이 좋습니다.",
+          sources: [{
+            title: "식약처 화장품 수입 안내",
+            url: "https://www.mfds.go.kr/index.do",
+            domain: "mfds.go.kr",
+            snippet: "화장품 수입 시 표준통관예정보고 필요",
+            official: true,
+            fetchedAt: Date.now(),
+          }],
+          model: "solar-pro2",
+          createdAt: Date.now(),
+        }),
+        followUpVerification: async () => ({
+          answerZh: "补充确认：小样同样受限，需按正式规则备齐标签。",
+          answerKo: "추가 확인: 샘플 역시 표시 기준을 충족해야 합니다.",
+          searchedAgain: true,
+          searchQueries: ["화장품 샘플 통관 식약처"],
+          addedSources: [{
+            title: "관세청 화장품 샘플 안내",
+            url: "https://www.customs.go.kr/kcs/main.do",
+            domain: "customs.go.kr",
+            snippet: "샘플 통관 기준",
+            official: true,
+            fetchedAt: Date.now(),
+          }],
+          model: "solar-pro2",
+        }),
+        pureRecordingList: async () => pureRecordings,
+        pureRecordingMinutesPlan: async () => ({
+          localTranscriptionAvailable: true,
+          willUploadAudio: false,
+          willUploadTranscript: true,
+          modelName: "solar-pro2",
+          provider: "compatible",
+          notice: "将先在本机离线转写录音，再将转写文本发送至云端模型（solar-pro2）生成会议纪要。是否继续？",
+        }),
+        pureRecordingGenerateMinutes: async () => ({
+          ...pureRecordings[0],
+          transcript: "[00:00] 本次会议确认了下季度上线计划。",
+          summary: {
+            sections: [
+              { title: "结论", items: ["确认下季度上线计划"] },
+              { title: "待办", items: ["周三前提交合规清单"] },
+              { title: "反复追问", items: [] },
+            ],
+          },
+          summaryModel: "solar-pro2",
+          summaryCreatedAt: Date.now(),
+        }),
+      },
+    });
+  });
+
+  await page.goto("/");
+  await page.evaluate(() => {
+    const emit = (window as any).testEmit;
+    for (let i = 0; i < 12; i++) {
+      emit({
+        type: "turn",
+        id: `t-${i}`,
+        original: i === 2 ? "화장품 수입할 때 식약처 통관 신고가 꼭 필요한가요?" : `테스트 발언 ${i}`,
+        translation: i === 2 ? "进口化妆品时必须做食药处通关申报吗？" : `测试发言 ${i}`,
+        timestamp: Date.now() + i * 1000,
+        final: true,
+        sourceLanguage: "ko",
+        targetLanguage: "zh",
+      });
+    }
+  });
+
+  const targetRow = page.locator('[data-turn-id="t-2"]');
+  await targetRow.getByRole("button", { name: "查这句" }).click();
+
+  const verifyCard = page.locator(".verify-card").first();
+  await expect(verifyCard).toContainText("政策");
+  await expect(verifyCard).toContainText("官方已核实");
+  await expect(verifyCard).toContainText("进口化妆品需完成韩国食药处标准通关预审");
+  await expect(verifyCard).toContainText("mfds.go.kr");
+
+  // Click timestamp to jump back to original caption row
+  await verifyCard.locator(".verify-time-btn").click();
+  await expect(targetRow).toHaveClass(/is-highlighted/);
+  await expect(page.getByRole("button", { name: "回到最新" })).toBeVisible();
+
+  // Inline follow-up expands inside card and merges newly found source back into original card
+  await verifyCard.getByRole("button", { name: /问这条/ }).click();
+  const followInput = verifyCard.locator(".verify-followup-form textarea");
+  await followInput.fill("那试用装小样也需要吗？");
+  await verifyCard.locator(".verify-followup-form button[type='submit']").click();
+  await expect(verifyCard).toContainText("小样同样受限");
+  await expect(verifyCard).toContainText("customs.go.kr");
+  await expect(verifyCard).toContainText("已补查 +1 来源");
+
+  // Switch to Pure Recording mode and verify upload confirmation gate before generating minutes
+  await page.getByRole("button", { name: "仅录音", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "纯录音模式（用于会后纪要）" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "开始录音", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "生成会议纪要" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText("发送至云端模型（solar-pro2）");
+  await page.getByRole("button", { name: "确认并生成会议纪要" }).click();
+  await expect(page.getByRole("region", { name: "会议总结" })).toContainText("确认下季度上线计划");
+});
