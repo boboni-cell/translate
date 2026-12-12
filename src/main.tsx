@@ -1004,11 +1004,11 @@ function App() {
                   await pause();
                   setSourceLanguage(next);
                 }}>
-                <option value="bilingual">中韩自动双向 · 中文 ⇄ 韩语</option>
-                <option value="zh">自动识别任意语言 → 中文</option>
-                <option value="ko">自动识别任意语言 → 한국어</option>
-                <option value="en">自动识别任意语言 → English</option>
-                <option value="ja">自动识别任意语言 → 日本語</option>
+                <option value="bilingual">中韩双向 · 中⇄韩</option>
+                <option value="zh">任意语 → 中文</option>
+                <option value="ko">任意语 → 한국어</option>
+                <option value="en">任意语 → English</option>
+                <option value="ja">任意语 → 日本語</option>
               </select>
               <ChevronDown className="select-chevron" size={13} aria-hidden="true" />
             </div>
@@ -1051,9 +1051,9 @@ function App() {
               <span className="chip-dot ok" title="索引可用" />
             )}
           </button>
-          <button className="nav-chip" onClick={() => setShowVoiceprint(true)}>
+          <button className="nav-chip" aria-label="我的声纹" title="我的声纹" onClick={() => setShowVoiceprint(true)}>
             <Fingerprint size={14} />
-            <span>我的声纹</span>
+            <span className="nav-label-compact">声纹</span>
             {settings?.voiceprint && <span className="chip-dot ok" title="已录入" />}
           </button>
           <button className="nav-chip" onClick={() => setShowAISettings(true)}>
@@ -1816,6 +1816,7 @@ function App() {
       )}
       {showGlossaryModal && (
         <GlossaryModal
+          api={api}
           glossary={settings?.customGlossary ?? emptyCustomGlossary()}
           busy={busy}
           onClose={() => setShowGlossaryModal(false)}

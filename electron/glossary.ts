@@ -137,3 +137,125 @@ export function formatGlossaryForAI(glossary?: CustomGlossary, relevantText?: st
 
   return lines.join("\n");
 }
+
+export interface ParsedGlossaryMarkdown {
+  asrFixes: AsrFixEntry[];
+  translations: FixedTranslationEntry[];
+  slangs: SlangEntry[];
+}
+
+/**
+ * Parses a Markdown (.md) glossary document into the 3 custom glossary categories.
+ * Supports:
+ * - Section headings (## 听错纠偏 / ## 固定译法 / ## 流行语)
+ * - Markdown tables (| col1 | col2 | col3 |)
+ * - Bullet/plain lines with arrows (->, →, =>) or colons (: / ：)
+ */
+export function parseGlossaryMarkdown(
+  markdown: string,
+  defaultSection: "asr" | "translation" | "slang" = "translation",
+): ParsedGlossaryMarkdown {
+  const result: ParsedGlossaryMarkdown = { asrFixes: [], translations: [], slangs: [] };
+  const text = markdown.replace(/^---\s*\n[\s\S]*?\n---\s*\n?/, "");
+  let section: "asr" | "translation" | "slang" = defaultSection;
+  let idSeq = 0;
+  const nextId = (prefix: string) => `${prefix}-md-${Date.now()}-${++idSeq}`;
+
+  const addAsr = (wrongRaw: string, correctRaw: string, noteRaw = "") => {
+    const correctForm = correctRaw.trim().slice(0, 80);
+    if (!correctForm) return;
+    const wrongVariants = wrongRaw
+      .split(/[,，、/]/)
+      .map((s) => s.trim().slice(0, 80))
+      .filter((s) => s && s !== correctForm);
+    const note = noteRaw.trim().slice(0, 160) || undefined;
+    result.asrFixes.push({ id: nextId("asr"), wrongVariants, correctForm, ...(note ? { note } : {}) });
+  };
+
+  const addTranslation = (sourceRaw: string, targetRaw: string, kindRaw = "") => {
+    const source = sourceRaw.trim().slice(0, 80);
+    const target = targetRaw.trim().slice(0, 80);
+    if (!source || !target) return;
+    const kind: FixedTranslationEntry["kind"] = /人名|person/i.test(kindRaw)
+      ? "person"
+      : /品牌|平台|brand/i.test(kindRaw)
+        ? "brand"
+        : "term";
+    result.translations.push({ id: nextId("tr"), source, target, kind });
+  };
+
+  const addSlang = (termRaw: string, defRaw: string, exRaw = "") => {
+    const term = termRaw.trim().slice(0, 80);
+    const definition = defRaw.trim().slice(0, 240);
+    if (!term || !definition) return;
+    const example = exRaw.trim().replace(/^例句?[:：]\s*/, "").slice(0, 240) || undefined;
+    result.slangs.push({ id: nextId("slang"), term, definition, ...(example ? { example } : {}) });
+  };
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    // 1. Headings switch active target section
+    const heading = trimmed.match(/^#{1,6}\s+(.+)$/);
+    if (heading) {
+      const h = heading[1].toLowerCase();
+      if (/听错|纠偏|识别|asr|语音/.test(h)) section = "asr";
+      else if (/流行语|行话|网络|俚语|slang|梗/.test(h)) section = "slang";
+      else if (/译法|翻译|术语|品牌|人名|translation|glossary/.test(h)) section = "translation";
+      continue;
+    }
+
+    // 2. Markdown table rows: | col1 | col2 | col3 |
+    if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+      const cells = trimmed.slice(1, -1).split("|").map((c) => c.trim());
+      if (cells.every((c) => /^:?-{2,}:?$/.test(c))) continue; // separator row
+      const joinedHeader = cells.join(" ").toLowerCase();
+      if (/^(原词|原文|词条|错词|易错|流行语|term|source|wrong)/.test(joinedHeader)) continue; // header row
+      if (cells.length >= 2) {
+        if (section === "asr") addAsr(cells[0], cells[1], cells[2] ?? "");
+        else if (section === "slang") addSlang(cells[0], cells[1], cells[2] ?? "");
+        else addTranslation(cells[0], cells[1], cells[2] ?? "");
+      }
+      continue;
+    }
+
+    // Strip bullet/number prefixes (-, *, +, 1.)
+    const line = trimmed.replace(/^(?:[-*+]|\d+[.)])\s+/, "").trim();
+    if (!line || line.startsWith(">")) continue;
+
+    // 3. Arrow syntax: A -> B  or  A → B  or  A => B
+    const arrowMatch = line.match(/^(.+?)\s*(?:→|->|=>)\s*(.+)$/);
+    if (arrowMatch) {
+      const left = arrowMatch[1].replace(/\*\*/g, "").trim();
+      const rightParts = arrowMatch[2].replace(/\*\*/g, "").split(/\s*[|｜]\s*/);
+      const right = rightParts[0]?.trim() ?? "";
+      const extra = rightParts[1]?.trim() ?? "";
+      if (section === "asr") addAsr(left, right, extra);
+      else if (section === "slang") addSlang(left, right, extra);
+      else addTranslation(left, right, extra);
+      continue;
+    }
+
+    // 4. Colon / dash definition syntax (great for slang or notes): term：definition | 例：...
+    const colonMatch = line.match(/^([^:：—–]{1,60})\s*(?:[:：]|—|–)\s*(.+)$/);
+    if (colonMatch) {
+      const left = colonMatch[1].replace(/\*\*/g, "").trim();
+      const rightParts = colonMatch[2].split(/\s*[|｜]\s*(?:例句?[:：]\s*)?|\s+例句?[:：]\s*/).filter(Boolean);
+      const def = rightParts[0]?.trim() ?? "";
+      const ex = rightParts[1]?.trim() ?? "";
+      if (section === "slang") addSlang(left, def, ex);
+      else if (section === "asr") addAsr("", left, def);
+      else addTranslation(left, def);
+      continue;
+    }
+
+    // 5. Plain single term line -> add as ASR recognition entity
+    if (section === "asr" && line.length <= 60) {
+      addAsr("", line.replace(/\*\*/g, ""));
+    }
+  }
+
+  return result;
+}
+

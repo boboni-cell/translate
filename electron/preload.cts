@@ -46,6 +46,7 @@ const api: DesktopAPI = {
   magpieStatus: () => ipcRenderer.invoke("magpie:status"),
   registerMagpieAgent: () => ipcRenderer.invoke("magpie:register-agent"),
   exportMeetingSession: (input) => ipcRenderer.invoke("meeting:export", input),
+  importGlossaryMarkdown: () => ipcRenderer.invoke("glossary:import-md"),
   getMeetingBrief: () => ipcRenderer.invoke("brief:get"),
   saveMeetingBrief: (brief) => ipcRenderer.invoke("brief:save", brief),
   extractMeetingBrief: () => ipcRenderer.invoke("brief:extract"),

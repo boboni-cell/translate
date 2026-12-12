@@ -658,6 +658,8 @@ test("the fullscreen workspace follows the viewport width on large displays", as
   await page.setViewportSize({ width: 1240, height: 850 });
   const windowed = (await transcript.boundingBox())!;
   expect(windowed.width).toBeGreaterThan(1240 - 64);
+  const helpBox = (await page.getByRole("button", { name: "使用说明" }).boundingBox())!;
+  expect(helpBox.x + helpBox.width).toBeLessThanOrEqual(1240);
   await expect(page.getByRole("button", { name: "开始翻译", exact: true })).toBeInViewport();
 });
 

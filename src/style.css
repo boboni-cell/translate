@@ -6510,3 +6510,341 @@ svg {
   align-items: center;
   gap: 6px;
 }
+
+
+/* ==========================================================================
+   UI Polish — Topbar Overflow Fix, Theme-Adaptive Modals & Glossary Alignment
+   ========================================================================== */
+
+/* 1. Topbar: crisp, zero-overflow layout across 850px–3008px and all skins */
+
+.topbar {
+  gap: 8px;
+  padding: 0 14px;
+  overflow: hidden;
+}
+
+.app.is-electron .topbar {
+  padding-left: 78px;
+}
+
+.topbar-left {
+  gap: 6px;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.topbar-nav {
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.topbar-sep {
+  margin: 0 2px;
+}
+
+.language-direction {
+  flex-shrink: 1;
+  max-width: 146px;
+}
+
+.language-direction select {
+  width: 100%;
+  max-width: 146px;
+  padding: 0 22px 0 9px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.status-pill {
+  padding: 0 8px;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.timer {
+  padding: 0 2px;
+  flex-shrink: 0;
+}
+
+.nav-chip {
+  padding: 0 7px;
+  gap: 4px;
+  font-size: 12px;
+}
+
+@media (max-width: 1120px) {
+  .topbar .status-pill {
+    display: none;
+  }
+  .nav-chip {
+    padding: 0 6px;
+    font-size: 11.5px;
+  }
+  .nav-chip .chip-meta {
+    display: none;
+  }
+}
+
+@media (max-width: 980px) {
+  .nav-chip .nav-label-compact,
+  .topbar-nav .skin-picker > button > span,
+  .topbar-nav button[aria-label="打开设置"] > span {
+    display: none;
+  }
+}
+
+/* 2. Theme-Adaptive Modals: harmonize with EVERY skin (zine-doodle, cupid, lab-log, paper, mint-workbench) */
+
+.magpie-sync-card,
+.hermes-sync-card {
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-default);
+}
+
+.hermes-sync-head {
+  color: var(--ink-primary);
+}
+
+.magpie-sync-card code {
+  background: var(--bg-pill);
+  color: var(--ink-primary);
+}
+
+.hermes-profile-btn {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  color: var(--ink-primary);
+}
+
+.hermes-profile-btn:hover:not(:disabled),
+.hermes-profile-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.hermes-profile-btn.secondary {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  color: var(--ink-secondary);
+}
+
+.hermes-profile-btn.secondary:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  border-color: var(--ink-primary);
+  color: var(--ink-primary);
+}
+
+/* Mint-workbench skin keeps its signature soft mint/sky accents */
+:root[data-skin="mint-workbench"] .magpie-sync-card {
+  background: linear-gradient(135deg, #eef6ff 0%, #f1fbf6 100%);
+  border-color: #c5dcff;
+}
+
+:root[data-skin="mint-workbench"] .hermes-sync-card {
+  background: linear-gradient(135deg, #ecf9f2 0%, #eef5ff 100%);
+  border-color: #c3e6d4;
+}
+
+/* Theme-harmonized KPI cards & badges inside Glossary & Brief modals */
+
+.wb-modal-head {
+  align-items: center;
+  padding-right: 28px;
+}
+
+.wb-modal-head-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.wb-head-badge.mint,
+.wb-head-badge.sky {
+  background: var(--bg-surface-subtle);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-default);
+}
+
+:root[data-skin="mint-workbench"] .wb-head-badge.mint {
+  background: #e5f8ee;
+  color: #147955;
+  border-color: #bfe8d2;
+}
+
+:root[data-skin="mint-workbench"] .wb-head-badge.sky {
+  background: #e9f2ff;
+  color: #1c5cc7;
+  border-color: #c6dcff;
+}
+
+.wb-kpi-card.mint,
+.wb-kpi-card.sky,
+.wb-kpi-card.amber {
+  background: var(--bg-surface-subtle);
+  color: var(--ink-primary);
+  border: 1.5px solid var(--border-default);
+}
+
+.wb-kpi-card.mint.active,
+.wb-kpi-card.sky.active,
+.wb-kpi-card.amber.active {
+  background: var(--bg-surface);
+  border-color: var(--accent);
+  box-shadow: 0 3px 12px rgba(24, 23, 20, 0.08);
+}
+
+.wb-kpi-card .wb-kpi-top {
+  color: var(--ink-secondary);
+}
+
+.wb-kpi-card.active .wb-kpi-top,
+.wb-kpi-card.active strong {
+  color: var(--ink-primary);
+}
+
+:root[data-skin="mint-workbench"] .wb-kpi-card.mint {
+  background: #eaf9f0;
+  color: #146c4b;
+  border-color: #cbeed9;
+}
+
+:root[data-skin="mint-workbench"] .wb-kpi-card.sky {
+  background: #ecf4ff;
+  color: #1b56b5;
+  border-color: #cde0ff;
+}
+
+:root[data-skin="mint-workbench"] .wb-kpi-card.amber {
+  background: #fff7e6;
+  color: #9e5608;
+  border-color: #fae0af;
+}
+
+:root[data-skin="mint-workbench"] .wb-kpi-card.active {
+  border-color: currentColor;
+}
+
+.wb-section-card.stance-card {
+  background: var(--bg-surface-subtle);
+  border-color: var(--border-strong);
+}
+
+.wb-stance-title {
+  color: var(--ink-primary);
+}
+
+.wb-toggle-card {
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-default);
+}
+
+.wb-toggle-copy strong {
+  color: var(--ink-primary);
+}
+
+.wb-toggle-copy span {
+  color: var(--ink-secondary);
+}
+
+:root[data-skin="mint-workbench"] .wb-section-card.stance-card {
+  background: #f3fbf7;
+  border-color: #c7ead8;
+}
+
+:root[data-skin="mint-workbench"] .wb-toggle-card {
+  background: #eef6ff;
+  border-color: #c9dfff;
+}
+
+/* 3. Glossary Modal: .md Import Button, Banner, and Crisp Baseline Alignment */
+
+.glossary-head-actions {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.glossary-import-btn {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.glossary-import-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  border-color: var(--ink-primary);
+}
+
+.glossary-import-banner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--ok-bg);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-ink);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.glossary-add-grid {
+  align-items: end;
+}
+
+.glossary-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.glossary-field .field-label {
+  margin: 0 !important;
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.glossary-field input,
+.glossary-field select {
+  height: 36px;
+  margin: 0 !important;
+  padding: 0 10px;
+  box-sizing: border-box;
+}
+
+.glossary-add-btn {
+  height: 36px;
+  padding: 0 13px;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--accent-ink);
+  border: 1px solid var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.glossary-add-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.glossary-add-btn:disabled {
+  background: var(--bg-pill);
+  border-color: var(--border-default);
+  color: var(--ink-tertiary);
+  opacity: 0.9;
+}

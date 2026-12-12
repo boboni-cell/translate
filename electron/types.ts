@@ -321,6 +321,7 @@ export interface DesktopAPI {
   magpieStatus?: () => Promise<MagpieStatus>;
   registerMagpieAgent?: () => Promise<MagpieStatus>;
   exportMeetingSession?: (input: MeetingExportInput) => Promise<MeetingExportResult>;
+  importGlossaryMarkdown?: () => Promise<{ fileName: string; content: string } | null>;
   getMeetingBrief?: () => Promise<MeetingBrief>;
   saveMeetingBrief?: (brief: MeetingBrief) => Promise<MeetingBrief>;
   extractMeetingBrief?: () => Promise<MeetingBrief>;

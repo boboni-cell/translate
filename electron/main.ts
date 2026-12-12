@@ -795,6 +795,18 @@ void app.whenReady().then(async () => {
     }
     return exportLiveMeetingFolder(recordsPath(), input, audioFiles);
   });
+  handle("glossary:import-md", async () => {
+    const result = await dialog.showOpenDialog(window, {
+      title: "选择 Markdown 词库文档 (.md)",
+      properties: ["openFile"],
+      filters: [{ name: "Markdown / 文本词库", extensions: ["md", "markdown", "txt"] }],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const filePath = result.filePaths[0];
+    const content = await readFile(filePath, "utf8");
+    if (content.length > 512 * 1024) throw new Error("词库文档过大（上限 512 KB）。");
+    return { fileName: path.basename(filePath), content };
+  });
   handle("brief:get", () => ({
     ...meetingBrief,
     folder: workSource?.index.folder ?? meetingBrief.folder,

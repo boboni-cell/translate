@@ -1,9 +1,10 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import {
   ArrowRight,
   BookOpen,
   Check,
   Ear,
+  FileUp,
   Languages,
   MessageCircleHeart,
   Plus,
@@ -14,9 +15,11 @@ import {
 import type {
   AsrFixEntry,
   CustomGlossary,
+  DesktopAPI,
   FixedTranslationEntry,
   SlangEntry,
 } from "../electron/types";
+import { parseGlossaryMarkdown } from "../electron/glossary";
 
 const SLANG_PRESETS: Omit<SlangEntry, "id">[] = [
   {
@@ -42,11 +45,13 @@ const SLANG_PRESETS: Omit<SlangEntry, "id">[] = [
 ];
 
 export function GlossaryModal({
+  api,
   glossary,
   busy,
   onClose,
   onSave,
 }: {
+  api?: DesktopAPI;
   glossary: CustomGlossary;
   busy: boolean;
   onClose: () => void;
@@ -56,6 +61,7 @@ export function GlossaryModal({
   const [asrFixes, setAsrFixes] = useState<AsrFixEntry[]>(glossary.asrFixes);
   const [translations, setTranslations] = useState<FixedTranslationEntry[]>(glossary.translations);
   const [slangs, setSlangs] = useState<SlangEntry[]>(glossary.slangs);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Form states
   const [wrongInput, setWrongInput] = useState("");
@@ -70,8 +76,74 @@ export function GlossaryModal({
   const [slangDef, setSlangDef] = useState("");
   const [slangEx, setSlangEx] = useState("");
 
+  const [importStatus, setImportStatus] = useState("");
+  const [importing, setImporting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+
+  function mergeParsedMarkdown(fileName: string, content: string) {
+    const parsed = parseGlossaryMarkdown(content, tab);
+    let addedAsr = 0;
+    let addedTr = 0;
+    let addedSlang = 0;
+
+    if (parsed.asrFixes.length) {
+      setAsrFixes((prev) => {
+        const existing = new Set(prev.map((x) => x.correctForm.toLowerCase()));
+        const fresh = parsed.asrFixes.filter((x) => !existing.has(x.correctForm.toLowerCase()));
+        addedAsr = fresh.length;
+        return [...fresh, ...prev];
+      });
+    }
+    if (parsed.translations.length) {
+      setTranslations((prev) => {
+        const existing = new Set(prev.map((x) => x.source.toLowerCase()));
+        const fresh = parsed.translations.filter((x) => !existing.has(x.source.toLowerCase()));
+        addedTr = fresh.length;
+        return [...fresh, ...prev];
+      });
+    }
+    if (parsed.slangs.length) {
+      setSlangs((prev) => {
+        const existing = new Set(prev.map((x) => x.term.toLowerCase()));
+        const fresh = parsed.slangs.filter((x) => !existing.has(x.term.toLowerCase()));
+        addedSlang = fresh.length;
+        return [...fresh, ...prev];
+      });
+    }
+
+    const total = parsed.asrFixes.length + parsed.translations.length + parsed.slangs.length;
+    if (total === 0) {
+      setError(`未在「${fileName}」中识别到有效词条（支持 Markdown 表格、原词 → 译法 或 流行语：释义）。`);
+      setImportStatus("");
+      return;
+    }
+    setError("");
+    const parts = [
+      parsed.asrFixes.length ? `听错纠偏 ${parsed.asrFixes.length} 条` : "",
+      parsed.translations.length ? `固定译法 ${parsed.translations.length} 条` : "",
+      parsed.slangs.length ? `流行语 ${parsed.slangs.length} 条` : "",
+    ].filter(Boolean);
+    setImportStatus(`已从「${fileName}」导入：${parts.join("、")}（新增 ${addedAsr + addedTr + addedSlang} 条，点击保存词库生效）`);
+  }
+
+  async function handleImportMdClick() {
+    if (busy || importing) return;
+    setError("");
+    if (api?.importGlossaryMarkdown) {
+      setImporting(true);
+      try {
+        const picked = await api.importGlossaryMarkdown();
+        if (picked) mergeParsedMarkdown(picked.fileName, picked.content);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "读取 .md 文档失败");
+      } finally {
+        setImporting(false);
+      }
+    } else {
+      fileInputRef.current?.click();
+    }
+  }
 
   function addAsrFix() {
     const correctForm = correctInput.trim();
@@ -156,12 +228,43 @@ export function GlossaryModal({
           <div className="wb-head-badge sky">
             <BookOpen size={18} />
           </div>
-          <div>
+          <div className="wb-modal-head-copy">
             <div className="eyebrow">CUSTOM GLOSSARY · 精细化词库</div>
             <h2 id="glossary-modal-title">自定义词库（听错纠偏 · 固定译法 · 流行语）</h2>
-            <p>把「名字被听错」和「词被翻错」分开处理；网络流行语提供语境释义与例句，不生硬字面替换。</p>
+            <p>把「名字被听错」和「词被翻错」分开处理；支持直接导入 Markdown (<code>.md</code>) 词库文档。</p>
+          </div>
+          <div className="glossary-head-actions">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".md,.markdown,.txt"
+              className="sr-only"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (!file) return;
+                void file.text().then((txt) => mergeParsedMarkdown(file.name, txt));
+                event.target.value = "";
+              }}
+            />
+            <button
+              type="button"
+              className="tool-btn glossary-import-btn"
+              disabled={busy || importing}
+              title="支持 ## 听错纠偏 / ## 固定译法 / ## 流行语 分节、Markdown 表格或 原词 → 译法 列表"
+              onClick={() => void handleImportMdClick()}
+            >
+              <FileUp size={14} />
+              <span>{importing ? "正在读取…" : "导入 .md 文档"}</span>
+            </button>
           </div>
         </div>
+
+        {importStatus && (
+          <div className="glossary-import-banner" role="status">
+            <Check size={14} />
+            <span>{importStatus}</span>
+          </div>
+        )}
 
         <div className="glossary-stat-grid" role="tablist" aria-label="词库分类">
           <button
@@ -215,8 +318,8 @@ export function GlossaryModal({
             <div className="glossary-pane">
               <div className="wb-section-card">
                 <div className="glossary-add-grid asr">
-                  <div>
-                    <label className="field-label" htmlFor="asr-wrong">容易被听错的词（多个用逗号隔开，可选）</label>
+                  <div className="glossary-field">
+                    <label className="field-label" htmlFor="asr-wrong">易听错写法（逗号隔开）</label>
                     <input
                       id="asr-wrong"
                       type="text"
@@ -226,7 +329,7 @@ export function GlossaryModal({
                       onChange={(e) => setWrongInput(e.target.value)}
                     />
                   </div>
-                  <div>
+                  <div className="glossary-field">
                     <label className="field-label" htmlFor="asr-correct">正确人名 / 品牌写法</label>
                     <input
                       id="asr-correct"
@@ -237,7 +340,7 @@ export function GlossaryModal({
                       onChange={(e) => setCorrectInput(e.target.value)}
                     />
                   </div>
-                  <div>
+                  <div className="glossary-field">
                     <label className="field-label" htmlFor="asr-note">备注身份（可选）</label>
                     <div className="wb-add-row">
                       <input
@@ -254,7 +357,7 @@ export function GlossaryModal({
                           }
                         }}
                       />
-                      <button type="button" className="primary" disabled={busy || !correctInput.trim()} onClick={addAsrFix}>
+                      <button type="button" className="glossary-add-btn" disabled={busy || !correctInput.trim()} onClick={addAsrFix}>
                         <Plus size={14} />
                         <span>添加</span>
                       </button>
@@ -265,7 +368,7 @@ export function GlossaryModal({
 
               <div className="glossary-entry-list">
                 {asrFixes.length === 0 ? (
-                  <p className="glossary-empty-hint">暂无听错纠偏词条。添加后既会增强语音识别热词，也会自动将常见误听字纠正为标准写法。</p>
+                  <p className="glossary-empty-hint">暂无听错纠偏词条。可手动添加，或点击右上角「导入 .md 文档」批量导入。</p>
                 ) : (
                   asrFixes.map((item) => (
                     <div key={item.id} className="glossary-row-card">
@@ -300,7 +403,7 @@ export function GlossaryModal({
             <div className="glossary-pane">
               <div className="wb-section-card">
                 <div className="glossary-add-grid tr">
-                  <div>
+                  <div className="glossary-field">
                     <label className="field-label" htmlFor="tr-kind">类型</label>
                     <select
                       id="tr-kind"
@@ -313,7 +416,7 @@ export function GlossaryModal({
                       <option value="term">固定专业术语</option>
                     </select>
                   </div>
-                  <div>
+                  <div className="glossary-field">
                     <label className="field-label" htmlFor="tr-source">原文词条</label>
                     <input
                       id="tr-source"
@@ -324,7 +427,7 @@ export function GlossaryModal({
                       onChange={(e) => setTrSource(e.target.value)}
                     />
                   </div>
-                  <div>
+                  <div className="glossary-field">
                     <label className="field-label" htmlFor="tr-target">指定译法</label>
                     <div className="wb-add-row">
                       <input
@@ -343,7 +446,7 @@ export function GlossaryModal({
                       />
                       <button
                         type="button"
-                        className="primary"
+                        className="glossary-add-btn"
                         disabled={busy || !trSource.trim() || !trTarget.trim()}
                         onClick={addTranslation}
                       >
@@ -357,7 +460,7 @@ export function GlossaryModal({
 
               <div className="glossary-entry-list">
                 {translations.length === 0 ? (
-                  <p className="glossary-empty-hint">暂无固定译法词条。添加后会同步给实时翻译引擎与查证 Agent，确保译名前后统一。</p>
+                  <p className="glossary-empty-hint">暂无固定译法词条。可手动添加，或点击「导入 .md 文档」读取表格 / `原词 → 译法` 列表。</p>
                 ) : (
                   translations.map((item) => (
                     <div key={item.id} className="glossary-row-card">
@@ -403,7 +506,7 @@ export function GlossaryModal({
                   ))}
                 </div>
                 <div className="glossary-add-grid slang">
-                  <div>
+                  <div className="glossary-field">
                     <label className="field-label" htmlFor="slang-term">网络流行语 / 行话缩写</label>
                     <input
                       id="slang-term"
@@ -414,7 +517,7 @@ export function GlossaryModal({
                       onChange={(e) => setSlangTerm(e.target.value)}
                     />
                   </div>
-                  <div>
+                  <div className="glossary-field">
                     <label className="field-label" htmlFor="slang-def">真实语境释义</label>
                     <input
                       id="slang-def"
@@ -425,7 +528,7 @@ export function GlossaryModal({
                       onChange={(e) => setSlangDef(e.target.value)}
                     />
                   </div>
-                  <div className="full">
+                  <div className="glossary-field full">
                     <label className="field-label" htmlFor="slang-ex">例句（可选）</label>
                     <div className="wb-add-row">
                       <input
@@ -444,7 +547,7 @@ export function GlossaryModal({
                       />
                       <button
                         type="button"
-                        className="primary"
+                        className="glossary-add-btn"
                         disabled={busy || !slangTerm.trim() || !slangDef.trim()}
                         onClick={() => addSlang()}
                       >

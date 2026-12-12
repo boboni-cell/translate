@@ -450,3 +450,37 @@ test("Magpie loopback detection, bridge config parser, and agent plugin contract
     await rm(home, { recursive: true, force: true });
   }
 });
+
+
+test("parseGlossaryMarkdown parses headings, tables, arrows, and slang definitions into 3 categories", async () => {
+  const { parseGlossaryMarkdown } = await import("../electron/glossary.js");
+  const md = `
+## 名字/专名听错纠偏
+- 보보니, 博博尼 -> Boboni | 主品牌
+| 错词 | 正确写法 | 备注 |
+| --- | --- | --- |
+| 酷庞, 쿠방 | Coupang | 韩国平台 |
+
+## 固定译法
+- 올리브영 → Olive Young | 品牌
+- 식약처 -> 韩国食药处 | 术语
+
+## 网络流行语
+- 내돈내산：我自己花钱买的（非广告） | 例句：진짜 내돈내산 후기예요.
+`;
+  const parsed = parseGlossaryMarkdown(md);
+  assert.equal(parsed.asrFixes.length, 2);
+  assert.deepEqual(parsed.asrFixes[0].wrongVariants, ["보보니", "博博尼"]);
+  assert.equal(parsed.asrFixes[0].correctForm, "Boboni");
+  assert.equal(parsed.asrFixes[1].correctForm, "Coupang");
+
+  assert.equal(parsed.translations.length, 2);
+  assert.equal(parsed.translations[0].source, "올리브영");
+  assert.equal(parsed.translations[0].target, "Olive Young");
+  assert.equal(parsed.translations[0].kind, "brand");
+
+  assert.equal(parsed.slangs.length, 1);
+  assert.equal(parsed.slangs[0].term, "내돈내산");
+  assert.match(parsed.slangs[0].definition, /我自己花钱买的/);
+  assert.match(parsed.slangs[0].example ?? "", /진짜 내돈내산/);
+});
