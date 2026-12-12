@@ -16,11 +16,11 @@ import { createHash, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import { serviceError } from "./translation.js";
 import { sonioxConfig, sonioxContext, SonioxTurns, type SonioxResponse } from "./soniox.js";
-import type { AIModelQuery, AutoVerifyGateRequest, MeetingBrief, Settings, SettingsStatus, SessionEvent, TranslationMode, WorkIndexStatus, WorkAnswer, VerifyDepth, VerifyRequest, VerifyFollowUpRequest } from "./types.js";
+import type { AIModelQuery, AutoVerifyGateRequest, MeetingBrief, MeetingExportInput, Settings, SettingsStatus, SessionEvent, TranslationMode, WorkIndexStatus, WorkAnswer, VerifyDepth, VerifyRequest, VerifyFollowUpRequest } from "./types.js";
 import { createVoiceprint, createVoiceprintFromClips, identifyVoice, prepareSpeakerModel, SpeakerAudio, type Voiceprint } from "./speaker.js";
 import { WorkIndex } from "./work-context.js";
 import { analyzeWorkContext, LOCAL_MODEL, localModelStatus } from "./ollama.js";
-import { analyzeConversation, askWorkQuestion, listAIModels, summarizeMeeting, readWorkWithAI, readWorkAudio, warmAnswerModel, suggestRecordingGlossary } from "./ai.js";
+import { analyzeConversation, askWorkQuestion, listAIModels, resetMagpieSessionId, summarizeMeeting, readWorkWithAI, readWorkAudio, warmAnswerModel, suggestRecordingGlossary } from "./ai.js";
 import { endTrialLease, requestTrialLease, type TrialLease } from "./trial.js";
 import { mergeRecordingGlossary, RecordedMeeting, speakerSampleWav } from "./recording-review.js";
 import { readRecordingPcm, transcribeRecording } from "./work-files.js";
@@ -28,6 +28,8 @@ import { verifyUtterance, followUpVerification, gateAutoVerification } from "./v
 import { applyAsrFixes, emptyCustomGlossary, normalizeCustomGlossary } from "./glossary.js";
 import { discoverHermesProfiles, discoverTavilyKeyFromEnv, hasLocalHermes } from "./hermes.js";
 import { defaultMeetingBrief, extractMeetingBriefFromWork, normalizeMeetingBrief } from "./meeting-brief.js";
+import { ensureMagpieBridgeDir, isLocalLoopbackUrl, magpieBridgeDir, probeMagpieStatus, readMagpieBridgeConnection, registerTranslateAgentInMagpie } from "./magpie.js";
+import { exportLiveMeetingFolder } from "./meeting-export.js";
 import {
   abortActivePureRecordings,
   appendPureRecordingChunk,
@@ -297,7 +299,7 @@ function setWorkSource(folder?: string, usingModel = false) {
         }
       },
       read: (source, material, visuals) => {
-        if (selectedModel.aiProvider !== "ollama" && !selectedModel.aiApiKey)
+        if (selectedModel.aiProvider !== "ollama" && !selectedModel.aiApiKey && !isLocalLoopbackUrl(selectedModel.aiBaseUrl))
           return Promise.reject(new Error("请在 AI 模型设置中填写 API Key"));
         return runIndexRequest(controller.signal, (signal) => readWorkWithAI(source, material, visuals, selectedModel, signal));
       },
@@ -374,7 +376,7 @@ function connectedIndex() {
   return workSource.index;
 }
 function ensureAIConfigured() {
-  if (settings.aiProvider !== "ollama" && !settings.aiApiKey)
+  if (settings.aiProvider !== "ollama" && !settings.aiApiKey && !isLocalLoopbackUrl(settings.aiBaseUrl))
     throw new Error("请先在服务设置中填写 AI API Key。");
 }
 
@@ -774,6 +776,25 @@ void app.whenReady().then(async () => {
     if (modelChanged && workSource?.usingModel) setWorkSource(workSource.index.folder, true);
     return status();
   });
+  handle("magpie:status", () => probeMagpieStatus());
+  handle("magpie:register-agent", async () => {
+    const pluginFolder = app.isPackaged
+      ? path.join(process.resourcesPath, "magpie")
+      : path.join(app.getAppPath(), "magpie");
+    return registerTranslateAgentInMagpie(pluginFolder);
+  });
+  handle("meeting:export", async (rawInput: unknown) => {
+    const input = rawInput as MeetingExportInput;
+    if (!input || typeof input.sessionKey !== "string" || !Array.isArray(input.utterances) || !Array.isArray(input.cards)) {
+      throw new Error("会议导出数据无效。");
+    }
+    const audioFiles: string[] = [];
+    for (const sid of input.recordingSessionIds ?? []) {
+      const review = typeof sid === "string" ? recordingReviews.get(sid) : undefined;
+      if (review?.path && existsSync(review.path)) audioFiles.push(review.path);
+    }
+    return exportLiveMeetingFolder(recordsPath(), input, audioFiles);
+  });
   handle("brief:get", () => ({
     ...meetingBrief,
     folder: workSource?.index.folder ?? meetingBrief.folder,
@@ -993,10 +1014,11 @@ void app.whenReady().then(async () => {
       throw new Error("模型服务配置无效。");
     const query = { ...input, aiBaseUrl: input.aiBaseUrl.trim(), aiApiKey: input.aiApiKey.trim() || settings.aiApiKey };
     if (query.aiProvider !== "ollama") {
-      if (!query.aiApiKey) throw new Error("请先填写 API Key。");
+      const loopback = isLocalLoopbackUrl(query.aiBaseUrl);
+      if (!query.aiApiKey && !loopback) throw new Error("请先填写 API Key。");
       let url: URL;
       try { url = new URL(query.aiBaseUrl); } catch { throw new Error("AI API 地址无效。"); }
-      if (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "localhost"].includes(url.hostname)))
+      if (url.protocol !== "https:" && !loopback)
         throw new Error("云端 AI API 必须使用 HTTPS。");
     }
     return listAIModels(query);
@@ -1079,7 +1101,59 @@ void app.whenReady().then(async () => {
     pause();
     archivedSegments.clear();
     archiveId = randomUUID();
+    resetMagpieSessionId();
   });
+
+  let magpieWatcher: FSWatcher | undefined;
+  let magpieBackup: Pick<Settings, "aiProvider" | "aiBaseUrl" | "aiModel" | "aiApiKey"> | undefined;
+  let magpieManagedActive = false;
+  if (!process.argv.some((arg) => arg.startsWith("--user-data-dir="))) {
+    const syncFromMagpieBridge = async () => {
+      if (active || socket) return;
+      const bridge = await readMagpieBridgeConnection();
+      if (bridge?.model && bridge?.baseUrl) {
+        if (!magpieManagedActive) {
+          magpieBackup = {
+            aiProvider: settings.aiProvider,
+            aiBaseUrl: settings.aiBaseUrl,
+            aiModel: settings.aiModel,
+            aiApiKey: settings.aiApiKey,
+          };
+          magpieManagedActive = true;
+        }
+        if (
+          settings.aiProvider !== "compatible" ||
+          settings.aiBaseUrl !== bridge.baseUrl ||
+          settings.aiModel !== bridge.model ||
+          settings.aiApiKey !== (bridge.apiKey ?? "")
+        ) {
+          settings = {
+            ...settings,
+            aiProvider: "compatible",
+            aiBaseUrl: bridge.baseUrl,
+            aiModel: bridge.model,
+            aiApiKey: bridge.apiKey ?? "",
+          };
+          await persistSettings(settings).catch(() => {});
+          emit({ type: "settings-updated", settings: status() });
+        }
+      } else if (magpieManagedActive && magpieBackup) {
+        magpieManagedActive = false;
+        settings = { ...settings, ...magpieBackup };
+        magpieBackup = undefined;
+        await persistSettings(settings).catch(() => {});
+        emit({ type: "settings-updated", settings: status() });
+      }
+    };
+    void ensureMagpieBridgeDir().then(async (dir) => {
+      await syncFromMagpieBridge();
+      try {
+        magpieWatcher = watch(dir, () => {
+          void syncFromMagpieBridge();
+        });
+      } catch { /* ignore watch errors */ }
+    }).catch(() => {});
+  }
 
   ipcMain.on("session:audio", (event, frame: unknown) => {
     if (
@@ -1107,6 +1181,7 @@ void app.whenReady().then(async () => {
   });
   app.on("window-all-closed", () => app.quit());
   app.on("before-quit", () => {
+    magpieWatcher?.close();
     void abortActivePureRecordings();
     for (const review of recordingReviews.values()) review.controller?.abort();
     workSource?.controller.abort(); workSource?.watcher?.close(); clearTimeout(workSource?.timer); stopSocket(); flushArchive();

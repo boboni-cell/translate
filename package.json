@@ -68,6 +68,10 @@
       {
         "from": ".env.example",
         "to": ".env.example"
+      },
+      {
+        "from": "magpie",
+        "to": "magpie"
       }
     ],
     "mac": {

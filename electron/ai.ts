@@ -1,7 +1,14 @@
+import { randomUUID } from "node:crypto";
 import type { GlossarySuggestion, MeetingSummaryMode, Settings, WorkAnswer } from "./types.js";
 import type { AIModelQuery } from "./types.js";
 import type { WorkContext, WorkVisual } from "./work-context.js";
 import { formatGlossaryForAI } from "./glossary.js";
+import { isLocalLoopbackUrl } from "./magpie.js";
+
+let currentMagpieSessionId = `translate-${randomUUID()}`;
+export function resetMagpieSessionId() {
+  currentMagpieSessionId = `translate-${randomUUID()}`;
+}
 
 function workEvidence(context: WorkContext) {
   return context.sections.map((section) => `## ${section.title}\n${section.content}`)
@@ -30,13 +37,15 @@ function compatibleEndpoint(baseUrl: string) {
 
 export async function listAIModels(query: AIModelQuery) {
   let url: string;
-  let headers: Record<string, string> = {};
+  let headers: Record<string, string> = { "User-Agent": "translate-desktop" };
   if (query.aiProvider === "ollama") url = "http://127.0.0.1:11434/api/tags";
   else {
     url = `${query.aiBaseUrl.replace(/\/+$/, "")}/models`;
-    headers = query.aiProvider === "anthropic"
-      ? { "x-api-key": query.aiApiKey, "anthropic-version": "2023-06-01" }
-      : { Authorization: `Bearer ${query.aiApiKey}` };
+    if (query.aiProvider === "anthropic") {
+      headers = { ...headers, "x-api-key": query.aiApiKey, "anthropic-version": "2023-06-01" };
+    } else if (query.aiApiKey) {
+      headers = { ...headers, Authorization: `Bearer ${query.aiApiKey}` };
+    }
   }
   const response = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
   if (!response.ok) throw new Error(`获取模型失败（${response.status}），请检查地址和 API Key。`);
@@ -189,9 +198,11 @@ async function requestAI(
     ] : textMessages,
   };
   const endpoint = compatibleEndpoint(settings.aiBaseUrl);
+  const isLoopback = isLocalLoopbackUrl(settings.aiBaseUrl);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...(settings.aiApiKey ? { Authorization: `Bearer ${settings.aiApiKey}` } : {}),
+    ...(isLoopback ? { "User-Agent": "translate-desktop", "X-Magpie-Session": currentMagpieSessionId } : {}),
   };
   let extraReasoningOff: Record<string, unknown> | undefined;
   if (disableReasoning && !update) {

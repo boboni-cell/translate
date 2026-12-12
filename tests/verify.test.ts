@@ -300,3 +300,153 @@ test("discoverHermesProfiles reads local Hermes config without exposing secrets 
     await rm(home, { recursive: true, force: true });
   }
 });
+
+
+test("exportLiveMeetingFolder writes independent meeting folder preserving utterance <-> card <-> source links", async () => {
+  const { writeFile, readFile } = await import("node:fs/promises");
+  const { exportLiveMeetingFolder } = await import("../electron/meeting-export.js");
+  const root = await mkdtemp(path.join(os.tmpdir(), "meeting-export-test-"));
+  try {
+    const fakeAudio = path.join(root, "raw-live.webm");
+    await writeFile(fakeAudio, Buffer.from([26, 69, 223, 163]));
+
+    const exported = await exportLiveMeetingFolder(
+      root,
+      {
+        sessionKey: "sess-abc12345",
+        startedAt: 1765500000000,
+        brief: {
+          topic: "韩国美妆渠道首单对齐",
+          focusPoints: ["食药处通关", "首单MOQ"],
+          extractedTerms: ["Olive Young"],
+          ourEntity: "中方品牌方",
+          ourBoundary: "FOB供货，不含韩国本地清关",
+          confirmed: true,
+          autoVerify: true,
+          updatedAt: 1765500000000,
+        },
+        verifyDepth: "strong",
+        utterances: [
+          {
+            turnId: "turn-1",
+            timestamp: 1765500010000,
+            original: "화장품 샘플도 식약처 신고 대상인가요?",
+            translation: "化妆品小样也属于食药处申报对象吗？",
+            sourceLanguage: "ko",
+            targetLanguage: "zh",
+            speaker: "2",
+          },
+        ],
+        cards: [
+          {
+            card: {
+              id: "uuid-card-1",
+              turnId: "turn-1",
+              timestamp: 1765500010000,
+              triggerOriginal: "화장품 샘플도 식약처 신고 대상인가요?",
+              triggerTranslation: "化妆品小样也属于食药处申报对象吗？",
+              category: "policy",
+              status: "verified",
+              depth: "strong",
+              tags: ["政策", "官方已核实", "强档"],
+              searchQueries: ["화장품 샘플 식약처 통관"],
+              conclusionZh: "促销赠品小样仍需办理标准通关预审。",
+              conclusionKo: "판촉용 샘플도 표준통관예정보고 대상입니다.",
+              impactZh: "需提前备齐成分文件。",
+              impactKo: "성분 서류를 미리 준비해야 합니다.",
+              adviceZh: "确认韩方进口商申报进度。",
+              adviceKo: "한국 수입사의 신고 일정을 확인하세요.",
+              exceptionsZh: "仅限展会展示非卖品满足限量时豁免。",
+              sources: [
+                {
+                  title: "식약처 공식 안내",
+                  url: "https://www.mfds.go.kr/sample-policy",
+                  domain: "mfds.go.kr",
+                  snippet: "샘플 통관 안내",
+                  official: true,
+                  fetchedAt: 1765500012000,
+                },
+              ],
+              model: "solar-pro2",
+              createdAt: 1765500013000,
+            },
+            followUps: [
+              { question: "需要几天？", answerZh: "一般 3-5 个工作日。", answerKo: "보통 3~5영업일 소요됩니다." },
+            ],
+          },
+        ],
+        summary: {
+          sections: [
+            { title: "结论", items: ["由韩方负责食药处通关预审"] },
+            { title: "待办", items: ["中方周五前提供英文INCI成分表"] },
+          ],
+        },
+      },
+      [fakeAudio],
+    );
+
+    assert.equal(exported.utteranceCount, 1);
+    assert.equal(exported.cardCount, 1);
+    assert.equal(exported.sourceCount, 1);
+    assert.equal(exported.copiedAudioCount, 1);
+    assert.match(path.basename(exported.folderPath), /^会议-\d{8}-\d{6}-韩国美妆渠道首单对齐$/);
+
+    const bundle = JSON.parse(await readFile(exported.meetingJsonPath, "utf8"));
+    assert.deepEqual(bundle.utterances[0].cardLabels, ["CARD-1"]);
+    assert.deepEqual(bundle.cards[0].sourceIds, ["SRC-1"]);
+    assert.deepEqual(bundle.sources[0].referencedByCardIds, ["CARD-1"]);
+    assert.deepEqual(bundle.sources[0].referencedByTurnIds, ["turn-1"]);
+    assert.deepEqual(bundle.links[0], {
+      turnId: "turn-1",
+      turnTime: bundle.utterances[0].time,
+      triggerOriginal: "화장품 샘플도 식약처 신고 대상인가요?",
+      cardLabel: "CARD-1",
+      cardId: "uuid-card-1",
+      sourceIds: ["SRC-1"],
+      sourceUrls: ["https://www.mfds.go.kr/sample-policy"],
+    });
+
+    const transcriptMd = await readFile(exported.transcriptPath, "utf8");
+    const cardsMd = await readFile(exported.cardsPath, "utf8");
+    const summaryMd = await readFile(exported.summaryPath, "utf8");
+    assert.match(transcriptMd, /\[CARD-1\]\(\.\/cards\.md#card-1\)/);
+    assert.match(cardsMd, /\.\/transcript\.md#turn-turn-1/);
+    assert.match(cardsMd, /\[SRC-1\].*https:\/\/www\.mfds\.go\.kr\/sample-policy/);
+    assert.match(summaryMd, /由韩方负责食药处通关预审/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Magpie loopback detection, bridge config parser, and agent plugin contract work cleanly", async () => {
+  const { writeFile, mkdir } = await import("node:fs/promises");
+  const { isLocalLoopbackUrl, readMagpieBridgeConnection } = await import("../electron/magpie.js");
+  const plugin = await import("../magpie/translate.agent.js");
+
+  assert.equal(isLocalLoopbackUrl("http://127.0.0.1:3425/v1"), true);
+  assert.equal(isLocalLoopbackUrl("http://localhost:3425/v1"), true);
+  assert.equal(isLocalLoopbackUrl("https://api.openai.com/v1"), false);
+
+  assert.equal(plugin.agent.id, "translate");
+  const connected = plugin.connect({
+    model: "group/default",
+    gateway: { v1: "http://127.0.0.1:3425/v1", key: "mgp-local" },
+  });
+  assert.equal(connected.model, "group/default");
+  assert.equal(connected.connection.baseURL, "http://127.0.0.1:3425/v1");
+
+  const home = await mkdtemp(path.join(os.tmpdir(), "magpie-bridge-test-"));
+  try {
+    const dir = path.join(home, ".config", "translate-magpie");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "connection.json"), JSON.stringify(connected));
+    const parsed = await readMagpieBridgeConnection(home);
+    assert.deepEqual(parsed, {
+      model: "group/default",
+      baseUrl: "http://127.0.0.1:3425/v1",
+      apiKey: "mgp-local",
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});

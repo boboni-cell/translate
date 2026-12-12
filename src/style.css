@@ -6452,3 +6452,61 @@ svg {
   border-color: #157f5d;
   color: #ffffff;
 }
+
+
+/* ==========================================================================
+   Stage 3 — Magpie Integration Card & Per-Meeting Folder Export Banner
+   ========================================================================== */
+
+.magpie-sync-card {
+  margin: 8px 0 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, #eef6ff 0%, #f1fbf6 100%);
+  border: 1px solid #c5dcff;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.magpie-sync-card p {
+  margin: 0 !important;
+  font-size: 11.5px !important;
+  line-height: 1.48 !important;
+  color: var(--ink-secondary) !important;
+}
+
+.magpie-sync-card code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(25, 87, 190, 0.08);
+  color: #1957be;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.hermes-profile-btn.secondary {
+  background: #f5f9ff;
+  border-color: #bfd7ff;
+  color: #1c56b8;
+}
+
+.hermes-profile-btn.secondary:hover:not(:disabled) {
+  background: #1c56b8;
+  border-color: #1c56b8;
+  color: #ffffff;
+}
+
+.notice.export-notice {
+  background: #e8f8ef;
+  border: 1px solid #bfe8d2;
+  color: #126948;
+  justify-content: space-between;
+}
+
+.export-notice-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

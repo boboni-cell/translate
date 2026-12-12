@@ -1,0 +1,18 @@
+{
+  "name": "magpie-agent-translate",
+  "version": "0.1.0",
+  "description": "Magpie agent plugin for 听译 · Translate (live bilingual captioning & verification assistant).",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "translate.agent.js"
+  ],
+  "magpie": {
+    "name": "听译 · Translate",
+    "summary": {
+      "zh": "在 Magpie 中直接为「听译 · Translate」选择实时建议与查证模型（或路由组），断开后自动恢复原配置。",
+      "en": "Choose the AI model or routing group for Translate in Magpie and restore previous settings on disconnect."
+    },
+    "agent": "./translate.agent.js"
+  }
+}

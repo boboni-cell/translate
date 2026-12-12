@@ -34,7 +34,9 @@ import type {
   CustomGlossary,
   DesktopAPI,
   HermesProfileSummary,
+  MagpieStatus,
   MeetingBrief,
+  MeetingExportResult,
   SessionEvent,
   SessionMode,
   SearchProvider,
@@ -85,6 +87,7 @@ type Segment = {
 type State = "idle" | "connecting" | "listening" | "paused" | "error";
 const aiProviders = [
   { id: "ollama", name: "本地 Ollama / Qwen", baseUrl: "http://127.0.0.1:11434/v1", model: "qwen3.8:27b" },
+  { id: "magpie", name: "Magpie 本地网关（统一模型 / 路由组）", baseUrl: "http://127.0.0.1:3425/v1", model: "" },
   { id: "nous", name: "Hermes / Nous (Solar Free)", baseUrl: "https://inference-api.nousresearch.com/v1", model: "upstage/solar-mini-4-5:free" },
   { id: "upstage", name: "Upstage / Solar", baseUrl: "https://api.upstage.ai/v1", model: "solar-pro2" },
   { id: "openrouter", name: "OpenRouter（Solar / 多厂商）", baseUrl: "https://openrouter.ai/api/v1", model: "" },
@@ -98,6 +101,15 @@ const aiProviders = [
   { id: "nanogpt", name: "NanoGPT", baseUrl: "https://api.nano-gpt.com/api/v1", model: "auto-model" },
   { id: "custom", name: "自定义兼容 API / 本地 Agent 网关", baseUrl: "", model: "" },
 ] as const;
+
+function isLoopbackBaseUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return ["127.0.0.1", "localhost", "::1", "[::1]"].includes(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
 const labels: Record<State, string> = {
   idle: "准备就绪",
   connecting: "正在连接",
@@ -217,6 +229,11 @@ function App() {
     updatedAt: 0,
   });
   const [ourRole, setOurRole] = useState("");
+  const [sessionKey, setSessionKey] = useState(() => crypto.randomUUID());
+  const sessionStartedAt = useRef<number>(0);
+  const [exportedFolderPath, setExportedFolderPath] = useState("");
+  const [exportingMeeting, setExportingMeeting] = useState(false);
+  const [exportResult, setExportResult] = useState<MeetingExportResult | null>(null);
   const seenAutoVerifyTurn = useRef("");
   const checkedAutoTopics = useRef<string[]>([]);
   const [highlightedTurnId, setHighlightedTurnId] = useState<string>("");
@@ -358,6 +375,8 @@ function App() {
         setSettings((previous) => previous && event.revision > (previous.workIndexRevision ?? 0) ? {
           ...previous, workSource: event.folder || undefined, workIndex: event.index, workIndexRevision: event.revision,
         } : previous);
+      } else if (event.type === "settings-updated") {
+        applySettings(event.settings);
       } else if (event.type === "speaker-match") {
         setMatchedTurns((previous) => ({ ...previous, [event.turnId]: event.name }));
       } else if (event.type === "speaker-error") {
@@ -544,6 +563,7 @@ function App() {
       if (current !== generation.current) return;
       await refreshDevices();
       const sessionId = await api.start(rate, consent, sourceLanguage, recordEnabled);
+      if (!sessionStartedAt.current) sessionStartedAt.current = Date.now();
       if (current !== generation.current) {
         mic.stop();
         return;
@@ -864,6 +884,49 @@ function App() {
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
   }, [modalOpen, showAssistant]);
+  async function exportCurrentMeeting() {
+    if (!api?.exportMeetingSession || exportingMeeting) return;
+    setExportingMeeting(true);
+    setError("");
+    try {
+      const completedCards = verifyCards
+        .filter((item) => item.result)
+        .map((item) => ({
+          card: item.result!,
+          followUps: item.followUps
+            .filter((f) => !f.pending && !f.error && (f.answerZh || f.answerKo))
+            .map(({ question, answerZh, answerKo }) => ({ question, answerZh, answerKo })),
+        }));
+      const res = await api.exportMeetingSession({
+        sessionKey,
+        existingFolderPath: exportedFolderPath || undefined,
+        startedAt: sessionStartedAt.current || captions[0]?.timestamp || Date.now(),
+        brief: meetingBrief,
+        ourRole: ourRole.trim() || settings?.ourRole || settings?.role || "",
+        verifyDepth,
+        utterances: captions.map((seg) => ({
+          turnId: seg.id,
+          timestamp: seg.timestamp,
+          original: seg.original,
+          translation: seg.translation,
+          sourceLanguage: seg.sourceLanguage,
+          targetLanguage: seg.targetLanguage,
+          speaker: seg.speaker,
+          speakerName: matchedTurns[seg.id],
+          asrFixed: seg.asrFixed,
+        })),
+        cards: completedCards,
+        summary: meetingSummary?.result,
+        recordingSessionIds: recordings.map((r) => r.sessionId),
+      });
+      setExportedFolderPath(res.folderPath);
+      setExportResult(res);
+    } catch (err) {
+      setError(microphoneError(err));
+    } finally {
+      setExportingMeeting(false);
+    }
+  }
   async function clear() {
     summaryRequest.current = undefined;
     assistant.clear();
@@ -871,6 +934,10 @@ function App() {
     setShowVerify(false);
     setVerifyCards([]);
     setHighlightedTurnId("");
+    setExportedFolderPath("");
+    setExportResult(null);
+    sessionStartedAt.current = 0;
+    setSessionKey(crypto.randomUUID());
     queuedQuestion.current = undefined;
     seenTurn.current = "";
     seenAutoVerifyTurn.current = "";
@@ -992,7 +1059,13 @@ function App() {
           <button className="nav-chip" onClick={() => setShowAISettings(true)}>
             <BrainCircuit size={14} />
             <span>AI 模型</span>
-            <span className="chip-meta">{settings?.aiProvider && settings.aiProvider !== "ollama" ? "API" : "Qwen"}</span>
+            <span className="chip-meta">
+              {settings?.aiProvider === "ollama"
+                ? "Qwen"
+                : settings?.aiBaseUrl?.includes("127.0.0.1:3425")
+                  ? "Magpie"
+                  : "API"}
+            </span>
           </button>
           <button
             className="nav-chip"
@@ -1070,6 +1143,35 @@ function App() {
             </button>
           </div>
         )}
+        {exportResult && (
+          <div className="notice export-notice" role="status">
+            <ShieldCheck size={15} />
+            <span>
+              本场已导出至独立会议文件夹（{exportResult.utteranceCount} 条对话 · {exportResult.cardCount} 张查证卡 · {exportResult.sourceCount} 条来源已建立双向对应）
+            </span>
+            <div className="export-notice-actions">
+              <button
+                type="button"
+                className="tool-btn"
+                onClick={() => void api?.openFolderPath?.(exportResult.folderPath)}
+              >
+                <FolderOpen size={13} />
+                <span>打开文件夹</span>
+              </button>
+              <button
+                type="button"
+                className="tool-btn"
+                onClick={() => void clear()}
+                title="清空本场字幕与查证卡，开启互不干扰的下一场会议"
+              >
+                <span>开启下一场</span>
+              </button>
+              <button aria-label="关闭导出提示" onClick={() => setExportResult(null)}>
+                <X size={15} />
+              </button>
+            </div>
+          </div>
+        )}
         <div className={`reading-area${assistantVisible ? ` assistant-${assistantLayout.dock}` : ""}`}
           style={{ "--assistant-size": `${assistantLayout[assistantLayout.dock]}%` } as React.CSSProperties}>
           <div className="transcript-card">
@@ -1145,6 +1247,15 @@ function App() {
                 </button>
                 <button className="tool-btn" disabled={!api || !hasTranscript || busy || !!summarizing} onClick={() => void requestMeetingSummary("final")}>
                   {summarizing === "final" ? "正在生成…" : "生成会后纪要"}
+                </button>
+                <button
+                  className="tool-btn"
+                  disabled={!api?.exportMeetingSession || (!hasTranscript && !verifyCards.length) || exportingMeeting}
+                  title="将本场完整双语对话、纪要和查证卡导出到独立会议文件夹，保留原句↔卡片↔来源对应"
+                  onClick={() => void exportCurrentMeeting()}
+                >
+                  <FolderOpen size={13} />
+                  <span>{exportingMeeting ? "正在导出…" : exportedFolderPath ? "更新本场导出" : "导出本场"}</span>
                 </button>
                 <span className="divider" aria-hidden="true" />
                 <button
@@ -2093,12 +2204,15 @@ function SettingsDialog({
   const [ourRole, setOurRole] = useState(settings?.ourRole ?? "");
   const [hermesProfiles, setHermesProfiles] = useState<HermesProfileSummary[]>([]);
   const [applyingHermesId, setApplyingHermesId] = useState("");
+  const [magpieInfo, setMagpieInfo] = useState<MagpieStatus>();
+  const [registeringMagpie, setRegisteringMagpie] = useState(false);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [aiVendor, setAiVendor] = useState(() => settings?.aiProvider === "ollama" ? "ollama" :
     aiProviders.find((provider) => provider.id !== "ollama" && provider.id !== "custom" && provider.baseUrl === settings?.aiBaseUrl)?.id ?? "custom");
   useEffect(() => {
     void api?.listHermesProfiles?.().then(setHermesProfiles).catch(() => {});
+    void api?.magpieStatus?.().then(setMagpieInfo).catch(() => {});
   }, [api]);
   useEffect(() => {
     setRole(settings?.role ?? "");
@@ -2204,6 +2318,76 @@ function SettingsDialog({
             onChange={(e) => setTerms(e.target.value)} disabled={busy} />
           <p className="modal-note">每行可填一个术语，或用「原词 → 译法」指定中韩译名。开始翻译时，职业背景和术语会发送至 Soniox。</p>
           </>}
+          {(magpieInfo?.running || magpieInfo?.cliAvailable) && (
+            <div className="magpie-sync-card">
+              <div className="hermes-sync-head">
+                <Layers size={14} />
+                <strong>Magpie 本地统一模型网关</strong>
+                <span className={`v-tag mini ${magpieInfo.running ? "verified" : "needs-confirm"}`}>
+                  {magpieInfo.running
+                    ? `网关在线${magpieInfo.version ? ` v${magpieInfo.version}` : ""}`
+                    : "已安装 · 未启动"}
+                </span>
+                {magpieInfo.bridgeConnected && magpieInfo.bridgeModel && (
+                  <span className="v-tag mini policy">Magpie 托管：{magpieInfo.bridgeModel}</span>
+                )}
+              </div>
+              <p>
+                可通过本机 Magpie 统一调用所有已登录订阅、API Key 与自动回退路由组（<code>group/...</code>），本机免填 API Key：
+                {magpieInfo.running && magpieInfo.models.length === 0 && "（当前 Magpie 尚未启用模型，请先在 Magpie 添加并开启模型服务商）"}
+              </p>
+              <div className="hermes-profile-list">
+                <button
+                  type="button"
+                  disabled={busy}
+                  className={`hermes-profile-btn${aiBaseUrl === magpieInfo.baseUrl ? " active" : ""}`}
+                  onClick={() => {
+                    setAiVendor("magpie");
+                    setAiProvider("compatible");
+                    setAiBaseUrl(magpieInfo.baseUrl);
+                    if (magpieInfo.models.length > 0) {
+                      setAvailableModels(magpieInfo.models);
+                      if (!magpieInfo.models.includes(aiModel)) setAiModel(magpieInfo.models[0]);
+                    } else if (magpieInfo.bridgeModel) {
+                      setAiModel(magpieInfo.bridgeModel);
+                    }
+                  }}
+                >
+                  <span>使用 Magpie 本地网关 ({magpieInfo.baseUrl})</span>
+                  {aiBaseUrl === magpieInfo.baseUrl && <Check size={12} />}
+                </button>
+                {magpieInfo.cliAvailable && (
+                  <button
+                    type="button"
+                    disabled={busy || registeringMagpie || magpieInfo.pluginRegistered}
+                    className="hermes-profile-btn secondary"
+                    onClick={async () => {
+                      if (!api?.registerMagpieAgent) return;
+                      setRegisteringMagpie(true);
+                      setError("");
+                      try {
+                        const updatedInfo = await api.registerMagpieAgent();
+                        setMagpieInfo(updatedInfo);
+                      } catch (err) {
+                        setError(microphoneError(err));
+                      } finally {
+                        setRegisteringMagpie(false);
+                      }
+                    }}
+                  >
+                    <span>
+                      {magpieInfo.pluginRegistered
+                        ? "已注册到 Magpie Agents 面板"
+                        : registeringMagpie
+                          ? "注册中…"
+                          : "注册「听译」到 Magpie Agents 面板"}
+                    </span>
+                    {magpieInfo.pluginRegistered && <Check size={12} />}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           {hermesProfiles.length > 0 && (
             <div className="hermes-sync-card">
               <div className="hermes-sync-head">
@@ -2268,13 +2452,15 @@ function SettingsDialog({
               {availableModels.map((model) => <option key={model} value={model}>{model}</option>)}
             </select> : <input id="ai-model" value={aiModel} placeholder={aiVendor === "ollama" ? "qwen3.8:27b" : "填写或自动获取模型"}
               onChange={(event) => setAiModel(event.target.value)} disabled={busy} />}
-            <button type="button" disabled={!api || busy || loadingModels || (aiVendor !== "ollama" && !aiApiKey.trim() && !settings?.aiApiKey)}
+            <button type="button" disabled={!api || busy || loadingModels || (aiVendor !== "ollama" && !isLoopbackBaseUrl(aiBaseUrl) && !aiApiKey.trim() && !settings?.aiApiKey)}
               onClick={async () => {
                 if (!api) return;
                 setLoadingModels(true); setError("");
                 try {
                   const models = await api.listAIModels({ aiProvider, aiBaseUrl, aiApiKey });
-                  if (!models.length) throw new Error("服务没有返回可选择的模型。");
+                  if (!models.length) throw new Error(isLoopbackBaseUrl(aiBaseUrl)
+                    ? "本地网关暂未返回可用模型，请先在 Magpie 添加并开启至少一个模型服务商。"
+                    : "服务没有返回可选择的模型。");
                   setAvailableModels(models);
                   if (!models.includes(aiModel)) setAiModel(models[0]);
                 } catch (err) { setError(microphoneError(err)); }
@@ -2283,10 +2469,10 @@ function SettingsDialog({
           </div>
           {aiVendor !== "ollama" && <>
             <label className="field-label" htmlFor="ai-api-key">
-              AI API Key {settings?.aiApiKey && <span><Check size={12} />已保存</span>}
+              AI API Key{isLoopbackBaseUrl(aiBaseUrl) ? "（本机 Magpie 免填，可选）" : ""} {settings?.aiApiKey && <span><Check size={12} />已保存</span>}
             </label>
             <input id="ai-api-key" type="password" autoComplete="off"
-              placeholder={settings?.aiApiKey ? "留空保留已保存的密钥" : "API 密钥"}
+              placeholder={isLoopbackBaseUrl(aiBaseUrl) ? "本机网关可直接留空；若有受限网关 Key 可选填" : settings?.aiApiKey ? "留空保留已保存的密钥" : "API 密钥"}
               value={aiApiKey} onChange={(event) => setAiApiKey(event.target.value)} disabled={busy} />
           </>}
           <label className="field-label" htmlFor="search-provider">
@@ -2329,7 +2515,7 @@ function SettingsDialog({
               saving ||
               (!aiOnly && !sonioxKey.trim() && !settings?.soniox && !settings?.trial) ||
               !aiModel.trim() ||
-              (aiProvider !== "ollama" && (!aiBaseUrl.trim() || (!aiApiKey.trim() && !settings?.aiApiKey)))
+              (aiProvider !== "ollama" && (!aiBaseUrl.trim() || (!isLoopbackBaseUrl(aiBaseUrl) && !aiApiKey.trim() && !settings?.aiApiKey)))
             }
           >
             {saving ? "正在保存…" : "保存设置"}

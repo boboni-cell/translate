@@ -1006,3 +1006,140 @@ test("stage 2 pre-meeting brief, auto-verify gate, depth tiers, and 3-part custo
   expect(calls[0].depth).toBe("strong");
   expect(calls[0].speakerStatus).toBe("身份未确认");
 });
+
+
+test("Magpie local gateway keyless connect and Stage 3 per-meeting export with session isolation work end-to-end", async ({ page }) => {
+  await page.addInitScript(() => {
+    let listener: (event: unknown) => void;
+    let savedSettings: Record<string, any> = {
+      soniox: true,
+      secureStorage: true,
+      role: "",
+      terms: "",
+      aiProvider: "ollama",
+      aiBaseUrl: "http://127.0.0.1:11434/v1",
+      aiModel: "qwen3.8:27b",
+      aiApiKey: false,
+    };
+    const exports: any[] = [];
+    Object.assign(window, {
+      testEmit: (event: unknown) => listener(event),
+      getExports: () => exports,
+      desktop: {
+        settings: async () => savedSettings,
+        saveSettings: async (next: Record<string, any>) => {
+          savedSettings = { ...savedSettings, ...next, soniox: true };
+          return savedSettings;
+        },
+        onEvent: (fn: typeof listener) => { listener = fn; return () => {}; },
+        pause: async () => {},
+        clear: async () => {},
+        magpieStatus: async () => ({
+          running: true,
+          baseUrl: "http://127.0.0.1:3425/v1",
+          version: "0.1.6059",
+          models: ["group/bilingual-fast", "upstage/solar-pro2"],
+          cliAvailable: true,
+          pluginRegistered: false,
+          bridgeConnected: false,
+        }),
+        registerMagpieAgent: async () => ({
+          running: true,
+          baseUrl: "http://127.0.0.1:3425/v1",
+          version: "0.1.6059",
+          models: ["group/bilingual-fast", "upstage/solar-pro2"],
+          cliAvailable: true,
+          pluginRegistered: true,
+          bridgeConnected: false,
+        }),
+        listAIModels: async () => ["group/bilingual-fast", "upstage/solar-pro2"],
+        verifyUtterance: async (req: any) => ({
+          id: "card-exp-1",
+          turnId: req.turnId,
+          timestamp: req.timestamp,
+          triggerOriginal: req.original,
+          triggerTranslation: req.translation,
+          category: "policy",
+          status: "verified",
+          tags: ["政策", "官方已核实"],
+          searchQueries: ["관세청 통관 고유부호"],
+          conclusionZh: "个人通关固有符号需与收件人实名一致。",
+          conclusionKo: "개인통관고유부호는 수령인 실명과 일치해야 합니다.",
+          impactZh: "需在结账页增加校验提示。",
+          impactKo: "결제 페이지에 검증 안내를 추가해야 합니다.",
+          adviceZh: "确认接口校验方式。",
+          adviceKo: "API 검증 방식을 확인하세요.",
+          sources: [{
+            title: "관세청 개인통관고유부호 안내",
+            url: "https://www.customs.go.kr/pccc",
+            domain: "customs.go.kr",
+            snippet: "수령인 실명 일치 필수",
+            official: true,
+            fetchedAt: Date.now(),
+          }],
+          model: "group/bilingual-fast",
+          createdAt: Date.now(),
+        }),
+        exportMeetingSession: async (input: any) => {
+          exports.push(input);
+          return {
+            folderPath: "/tmp/听译记录/会议-20261212-165500-跨境结账合规",
+            meetingJsonPath: "/tmp/听译记录/会议-20261212-165500-跨境结账合规/meeting.json",
+            transcriptPath: "/tmp/听译记录/会议-20261212-165500-跨境结账合规/transcript.md",
+            cardsPath: "/tmp/听译记录/会议-20261212-165500-跨境结账合规/cards.md",
+            summaryPath: "/tmp/听译记录/会议-20261212-165500-跨境结账合规/summary.md",
+            utteranceCount: input.utterances.length,
+            cardCount: input.cards.length,
+            sourceCount: 1,
+            copiedAudioCount: 0,
+          };
+        },
+        openFolderPath: async () => "",
+      },
+    });
+  });
+
+  await page.goto("/");
+
+  // 1. Connect to local Magpie gateway without needing an API Key + register agent plugin
+  await page.getByRole("button", { name: /AI 模型/ }).click();
+  const aiDialog = page.getByRole("dialog");
+  await expect(aiDialog).toContainText("Magpie 本地统一模型网关");
+  await expect(aiDialog).toContainText("网关在线 v0.1.6059");
+  await aiDialog.getByRole("button", { name: /使用 Magpie 本地网关/ }).click();
+  await expect(aiDialog.getByLabel("模型名称")).toHaveValue("group/bilingual-fast");
+  await aiDialog.getByRole("button", { name: /注册「听译」到 Magpie Agents 面板/ }).click();
+  await expect(aiDialog).toContainText("已注册到 Magpie Agents 面板");
+  await aiDialog.getByRole("button", { name: "保存设置" }).click();
+  await expect(aiDialog).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /AI 模型/ })).toContainText("Magpie");
+
+  // 2. Emit utterance, generate verification card, and export independent meeting folder
+  await page.evaluate(() => {
+    (window as any).testEmit({
+      type: "turn",
+      id: "m-1",
+      original: "개인통관고유부호가 수령인 이름과 달라도 통관이 되나요?",
+      translation: "个人通关固有符号和收件人姓名不一致也能通关吗？",
+      timestamp: Date.now(),
+      final: true,
+      sourceLanguage: "ko",
+      targetLanguage: "zh",
+    });
+  });
+  await page.locator('[data-turn-id="m-1"]').getByRole("button", { name: "查这句" }).click();
+  await expect(page.locator(".verify-card")).toContainText("个人通关固有符号需与收件人实名一致");
+
+  await page.getByRole("button", { name: "导出本场" }).click();
+  await expect(page.locator(".export-notice")).toContainText("1 条对话 · 1 张查证卡 · 1 条来源已建立双向对应");
+
+  const exportedCalls = await page.evaluate(() => (window as any).getExports());
+  expect(exportedCalls).toHaveLength(1);
+  expect(exportedCalls[0].cards[0].card.turnId).toBe("m-1");
+
+  // 3. Click "开启下一场" to verify clean session isolation (no leftover captions or cards)
+  await page.getByRole("button", { name: "开启下一场" }).click();
+  await expect(page.locator(".transcript-row")).toHaveCount(0);
+  await expect(page.locator(".verify-card")).toHaveCount(0);
+  await expect(page.getByText("准备好，开始一段对话")).toBeVisible();
+});

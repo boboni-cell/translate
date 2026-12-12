@@ -52,6 +52,59 @@ export interface HermesProfileSummary {
   source: string;
 }
 
+export interface MagpieStatus {
+  running: boolean;
+  baseUrl: string;
+  version?: string;
+  models: string[];
+  cliAvailable: boolean;
+  pluginRegistered: boolean;
+  bridgeConnected: boolean;
+  bridgeModel?: string;
+}
+
+export interface MeetingExportUtterance {
+  turnId: string;
+  timestamp: number;
+  original: string;
+  translation?: string;
+  sourceLanguage?: string;
+  targetLanguage?: string;
+  speaker?: string;
+  speakerName?: string;
+  asrFixed?: string[];
+}
+
+export interface MeetingExportCard {
+  card: VerifyCardResult;
+  followUps: VerifyFollowUpEntry[];
+}
+
+export interface MeetingExportInput {
+  sessionKey: string;
+  existingFolderPath?: string;
+  startedAt?: number;
+  brief?: MeetingBrief;
+  ourRole?: string;
+  verifyDepth?: VerifyDepth;
+  utterances: MeetingExportUtterance[];
+  cards: MeetingExportCard[];
+  summary?: MeetingSummary;
+  recordingSessionIds?: string[];
+}
+
+export interface MeetingExportResult {
+  folderPath: string;
+  meetingJsonPath: string;
+  transcriptPath: string;
+  cardsPath: string;
+  summaryPath: string;
+  utteranceCount: number;
+  cardCount: number;
+  sourceCount: number;
+  copiedAudioCount: number;
+}
+
 export interface Settings {
   sonioxKey: string; role: string; terms: string;
   aiProvider: AIProvider; aiBaseUrl: string; aiModel: string; aiApiKey: string;
@@ -220,6 +273,7 @@ export type SessionEvent =
   | { type: "recording-review"; sessionId: string; review: RecordingReview }
   | { type: "answer-progress"; requestId: string; answer: WorkAnswer }
   | { type: "work-index"; folder: string; revision: number; index?: WorkIndexStatus }
+  | { type: "settings-updated"; settings: SettingsStatus }
   | { type: "pure-minutes-progress"; recordingId: string; stage: "transcribing" | "summarizing" | "done" | "error"; message: string }
   | {
       type: "segment";
@@ -264,6 +318,9 @@ export interface DesktopAPI {
   listAIModels: (query: AIModelQuery) => Promise<string[]>;
   listHermesProfiles?: () => Promise<HermesProfileSummary[]>;
   applyHermesProfile?: (profileId: string) => Promise<SettingsStatus>;
+  magpieStatus?: () => Promise<MagpieStatus>;
+  registerMagpieAgent?: () => Promise<MagpieStatus>;
+  exportMeetingSession?: (input: MeetingExportInput) => Promise<MeetingExportResult>;
   getMeetingBrief?: () => Promise<MeetingBrief>;
   saveMeetingBrief?: (brief: MeetingBrief) => Promise<MeetingBrief>;
   extractMeetingBrief?: () => Promise<MeetingBrief>;
