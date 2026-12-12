@@ -6521,7 +6521,9 @@ svg {
 .topbar {
   gap: 8px;
   padding: 0 14px;
-  overflow: hidden;
+  overflow: visible;
+  position: relative;
+  z-index: 40;
 }
 
 .app.is-electron .topbar {
