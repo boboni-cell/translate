@@ -52,8 +52,8 @@ app.on("second-instance", () => {
   }
 });
 let settings: Settings = {
-  sonioxKey: "", role: "", terms: "", aiProvider: "ollama",
-  aiBaseUrl: "http://127.0.0.1:11434/v1", aiModel: "qwen3.8:27b", aiApiKey: "",
+  sonioxKey: "", role: "", terms: "", aiProvider: "trial",
+  aiBaseUrl: "", aiModel: "upstage/solar-mini-4-5:free", aiApiKey: "",
   searchProvider: "auto", searchApiKey: "", ourRole: "",
   verifyDepth: "medium", customGlossary: emptyCustomGlossary(),
 };
@@ -299,7 +299,7 @@ function setWorkSource(folder?: string, usingModel = false) {
         }
       },
       read: (source, material, visuals) => {
-        if (selectedModel.aiProvider !== "ollama" && !selectedModel.aiApiKey && !isLocalLoopbackUrl(selectedModel.aiBaseUrl))
+        if (selectedModel.aiProvider !== "ollama" && selectedModel.aiProvider !== "trial" && !selectedModel.aiApiKey && !isLocalLoopbackUrl(selectedModel.aiBaseUrl))
           return Promise.reject(new Error("请在 AI 模型设置中填写 API Key"));
         return runIndexRequest(controller.signal, (signal) => readWorkWithAI(source, material, visuals, selectedModel, signal));
       },
@@ -376,8 +376,8 @@ function connectedIndex() {
   return workSource.index;
 }
 function ensureAIConfigured() {
-  if (settings.aiProvider !== "ollama" && !settings.aiApiKey && !isLocalLoopbackUrl(settings.aiBaseUrl))
-    throw new Error("请先在服务设置中填写 AI API Key。");
+  if (settings.aiProvider !== "ollama" && settings.aiProvider !== "trial" && !settings.aiApiKey && !isLocalLoopbackUrl(settings.aiBaseUrl))
+    throw new Error("请先在服务设置中填写 AI API Key，或切换为「内置免费试用」。");
 }
 
 const answerControllers = new Map<string, AbortController>();
@@ -1021,11 +1021,11 @@ void app.whenReady().then(async () => {
     return summarizeMeeting(transcript.trim(), mode, settings);
   });
   handle("ai:list-models", async (input: AIModelQuery) => {
-    if (!input || !["ollama", "compatible", "anthropic"].includes(input.aiProvider) ||
+    if (!input || !["trial", "ollama", "compatible", "anthropic"].includes(input.aiProvider) ||
       typeof input.aiBaseUrl !== "string" || typeof input.aiApiKey !== "string")
       throw new Error("模型服务配置无效。");
     const query = { ...input, aiBaseUrl: input.aiBaseUrl.trim(), aiApiKey: input.aiApiKey.trim() || settings.aiApiKey };
-    if (query.aiProvider !== "ollama") {
+    if (query.aiProvider !== "ollama" && query.aiProvider !== "trial") {
       const loopback = isLocalLoopbackUrl(query.aiBaseUrl);
       if (!query.aiApiKey && !loopback) throw new Error("请先填写 API Key。");
       let url: URL;
@@ -1061,7 +1061,7 @@ void app.whenReady().then(async () => {
       !input ||
       typeof input.sonioxKey !== "string" ||
       typeof input.role !== "string" || typeof input.terms !== "string" ||
-      !["ollama", "compatible", "anthropic"].includes(input.aiProvider) ||
+      !["trial", "ollama", "compatible", "anthropic"].includes(input.aiProvider) ||
       typeof input.aiBaseUrl !== "string" || typeof input.aiModel !== "string" || typeof input.aiApiKey !== "string" ||
       input.role.length > 1000 || input.terms.length > 10000 || input.aiBaseUrl.length > 500 || input.aiModel.length > 100
     )

@@ -82,7 +82,7 @@ export async function extractMeetingBriefFromWork(
   signal?: AbortSignal,
 ): Promise<MeetingBrief> {
   const fallback = heuristicBriefFromWork(context, settings.ourRole || settings.role);
-  const hasAI = settings.aiProvider === "ollama" || !!settings.aiApiKey;
+  const hasAI = settings.aiProvider === "ollama" || settings.aiProvider === "trial" || !!settings.aiApiKey;
   if (!hasAI) return fallback;
 
   const evidence = context.sections

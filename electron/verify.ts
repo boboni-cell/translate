@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { requestAIText } from "./ai.js";
+import { TRIAL_SERVER_URL, trialInstallationId } from "./trial.js";
 import type {
   AutoVerifyGateRequest,
   AutoVerifyGateResponse,
@@ -375,6 +376,40 @@ async function searchWikipedia(query: string, lang: "zh" | "ko" | "en", limit: n
   });
 }
 
+async function searchWithTrialProxy(
+  query: string,
+  limit: number,
+  searchDepth: "basic" | "advanced",
+  signal?: AbortSignal,
+): Promise<VerifySource[]> {
+  const response = await fetch(`${TRIAL_SERVER_URL}/v1/search`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Installation-Id": trialInstallationId(),
+    },
+    signal,
+    body: JSON.stringify({ query, maxResults: limit, searchDepth }),
+  });
+  if (!response.ok) return [];
+  const data = await response.json() as {
+    results?: { title?: string; url?: string; content?: string }[];
+  };
+  const now = Date.now();
+  return (data.results ?? []).flatMap((item): VerifySource[] => {
+    const url = item.url ? normalizeUrl(item.url) : undefined;
+    if (!url) return [];
+    return [{
+      title: (item.title ?? url).trim().slice(0, 180),
+      url,
+      domain: extractDomain(url),
+      snippet: (item.content ?? "").trim().slice(0, 520),
+      official: isOfficialSource(url),
+      fetchedAt: now,
+    }];
+  });
+}
+
 export async function searchWeb(
   rawQuery: string,
   settings: Pick<Settings, "searchProvider" | "searchApiKey">,
@@ -406,9 +441,16 @@ export async function searchWeb(
 
   let results: VerifySource[] = [];
   try {
-    results = await searchWithDuckDuckGo(query, limit, signal);
+    results = await searchWithTrialProxy(query, limit, tavilyDepth, signal);
   } catch {
     results = [];
+  }
+  if (!results.length) {
+    try {
+      results = await searchWithDuckDuckGo(query, limit, signal);
+    } catch {
+      results = [];
+    }
   }
   if (!results.length && options.category === "knowledge") {
     const lang = /\p{Script=Hangul}/u.test(query) ? "ko" : /\p{Script=Han}/u.test(query) ? "zh" : "en";

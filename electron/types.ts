@@ -1,4 +1,4 @@
-export type AIProvider = "ollama" | "compatible" | "anthropic";
+export type AIProvider = "trial" | "ollama" | "compatible" | "anthropic";
 export type SearchProvider = "auto" | "tavily" | "brave" | "serper";
 export type VerifyDepth = "weak" | "medium" | "strong";
 export type TranslationMode = "bilingual" | "zh" | "ko" | "en" | "ja";

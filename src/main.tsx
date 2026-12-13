@@ -86,21 +86,55 @@ type Segment = {
 };
 type State = "idle" | "connecting" | "listening" | "paused" | "error";
 const aiProviders = [
+  { id: "trial", name: "内置免费试用（无需 Key · 开箱即用）", baseUrl: "", model: "upstage/solar-mini-4-5:free" },
+  { id: "deepseek", name: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4.1-mini" },
+  { id: "anthropic", name: "Anthropic / Claude", baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-5" },
+  { id: "gemini", name: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash" },
+  { id: "qwen", name: "阿里云百炼 / 通义千问 (Qwen)", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+  { id: "moonshot", name: "Moonshot / Kimi", baseUrl: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k" },
+  { id: "zhipu", name: "智谱清言 / GLM", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
+  { id: "doubao", name: "火山方舟 / 豆包", baseUrl: "https://ark.cn-beijing.volces.com/api/v3", model: "" },
+  { id: "minimax", name: "MiniMax", baseUrl: "https://api.minimax.chat/v1", model: "MiniMax-Text-01" },
+  { id: "siliconflow", name: "硅基流动 / SiliconFlow", baseUrl: "https://api.siliconflow.cn/v1", model: "" },
+  { id: "openrouter", name: "OpenRouter（Solar / 多厂商）", baseUrl: "https://openrouter.ai/api/v1", model: "upstage/solar-mini-4-5:free" },
+  { id: "xai", name: "xAI / Grok", baseUrl: "https://api.x.ai/v1", model: "" },
+  { id: "upstage", name: "Upstage / Solar", baseUrl: "https://api.upstage.ai/v1", model: "solar-pro2" },
+  { id: "groq", name: "Groq", baseUrl: "https://api.groq.com/openai/v1", model: "" },
+  { id: "nanogpt", name: "NanoGPT", baseUrl: "https://api.nano-gpt.com/api/v1", model: "auto-model" },
   { id: "ollama", name: "本地 Ollama / Qwen", baseUrl: "http://127.0.0.1:11434/v1", model: "qwen3.8:27b" },
   { id: "magpie", name: "Magpie 本地网关（统一模型 / 路由组）", baseUrl: "http://127.0.0.1:3425/v1", model: "" },
   { id: "nous", name: "Hermes / Nous (Solar Free)", baseUrl: "https://inference-api.nousresearch.com/v1", model: "upstage/solar-mini-4-5:free" },
-  { id: "upstage", name: "Upstage / Solar", baseUrl: "https://api.upstage.ai/v1", model: "solar-pro2" },
-  { id: "openrouter", name: "OpenRouter（Solar / 多厂商）", baseUrl: "https://openrouter.ai/api/v1", model: "" },
-  { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "" },
-  { id: "xai", name: "xAI / Grok", baseUrl: "https://api.x.ai/v1", model: "" },
-  { id: "anthropic", name: "Anthropic / Claude", baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-5" },
-  { id: "deepseek", name: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "" },
-  { id: "gemini", name: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "" },
-  { id: "qwen", name: "阿里云百炼 / Qwen", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "" },
-  { id: "siliconflow", name: "轨迹流动 / 硅基流动", baseUrl: "https://api.siliconflow.cn/v1", model: "" },
-  { id: "nanogpt", name: "NanoGPT", baseUrl: "https://api.nano-gpt.com/api/v1", model: "auto-model" },
   { id: "custom", name: "自定义兼容 API / 本地 Agent 网关", baseUrl: "", model: "" },
 ] as const;
+
+const VENDOR_PREFERRED_MODELS: Record<string, string[]> = {
+  deepseek: ["deepseek-chat", "deepseek-v3"],
+  openai: ["gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1", "gpt-4o"],
+  anthropic: ["claude-sonnet-4", "claude-3-7-sonnet", "claude-3-5-sonnet", "claude-3-5-haiku"],
+  gemini: ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-pro"],
+  qwen: ["qwen-plus", "qwen-turbo", "qwen-max"],
+  moonshot: ["kimi-k2", "moonshot-v1-8k", "moonshot-v1-32k"],
+  zhipu: ["glm-4-flash", "glm-4-plus", "glm-4-air"],
+  siliconflow: ["Qwen/Qwen2.5-72B-Instruct", "deepseek-ai/DeepSeek-V3", "Qwen/Qwen2.5-7B-Instruct"],
+  openrouter: ["upstage/solar-mini-4-5:free", "google/gemini-2.5-flash", "deepseek/deepseek-chat"],
+  xai: ["grok-3-mini", "grok-2-latest", "grok-3"],
+  upstage: ["solar-pro2", "solar-mini"],
+  groq: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+};
+
+function pickRecommendedModel(vendor: string, models: string[], currentModel: string): string {
+  if (currentModel && models.includes(currentModel)) return currentModel;
+  const preferred = VENDOR_PREFERRED_MODELS[vendor] ?? [];
+  for (const hint of preferred) {
+    const exact = models.find((m) => m.toLowerCase() === hint.toLowerCase());
+    if (exact) return exact;
+    const partial = models.find((m) => m.toLowerCase().includes(hint.toLowerCase()));
+    if (partial) return partial;
+  }
+  const chatLike = models.find((m) => !/(embed|whisper|tts|audio|dall-e|imagen|moderation|rerank|babbage|davinci)/i.test(m));
+  return chatLike ?? models[0] ?? currentModel;
+}
 
 function isLoopbackBaseUrl(rawUrl: string): boolean {
   try {
@@ -1060,11 +1094,13 @@ function App() {
             <BrainCircuit size={14} />
             <span>AI 模型</span>
             <span className="chip-meta">
-              {settings?.aiProvider === "ollama"
-                ? "Qwen"
-                : settings?.aiBaseUrl?.includes("127.0.0.1:3425")
-                  ? "Magpie"
-                  : "API"}
+              {settings?.aiProvider === "trial"
+                ? "试用"
+                : settings?.aiProvider === "ollama"
+                  ? "Qwen"
+                  : settings?.aiBaseUrl?.includes("127.0.0.1:3425")
+                    ? "Magpie"
+                    : "API"}
             </span>
           </button>
           <button
@@ -2209,8 +2245,16 @@ function SettingsDialog({
   const [registeringMagpie, setRegisteringMagpie] = useState(false);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
-  const [aiVendor, setAiVendor] = useState(() => settings?.aiProvider === "ollama" ? "ollama" :
-    aiProviders.find((provider) => provider.id !== "ollama" && provider.id !== "custom" && provider.baseUrl === settings?.aiBaseUrl)?.id ?? "custom");
+  const [autoFetchNote, setAutoFetchNote] = useState("");
+  const lastFetchedSigRef = useRef("");
+  const resolveVendor = (s?: SettingsStatus) => {
+    if (s?.aiProvider === "trial") return "trial";
+    if (s?.aiProvider === "ollama" || !s) return "ollama";
+    return aiProviders.find((provider) =>
+      provider.id !== "trial" && provider.id !== "ollama" && provider.id !== "custom" && provider.baseUrl === s.aiBaseUrl
+    )?.id ?? "custom";
+  };
+  const [aiVendor, setAiVendor] = useState(() => resolveVendor(settings));
   useEffect(() => {
     void api?.listHermesProfiles?.().then(setHermesProfiles).catch(() => {});
     void api?.magpieStatus?.().then(setMagpieInfo).catch(() => {});
@@ -2224,9 +2268,44 @@ function SettingsDialog({
     setAiModel(settings?.aiModel ?? "qwen3.8:27b");
     setSearchProvider(settings?.searchProvider ?? "auto");
     setOurRole(settings?.ourRole ?? "");
-    setAiVendor(settings?.aiProvider === "ollama" ? "ollama" :
-      aiProviders.find((provider) => provider.id !== "ollama" && provider.id !== "custom" && provider.baseUrl === settings?.aiBaseUrl)?.id ?? "custom");
+    setAiVendor(resolveVendor(settings));
   }, [settings?.role, settings?.terms, settings?.aiProvider, settings?.aiBaseUrl, settings?.aiModel, settings?.searchProvider, settings?.ourRole]);
+  useEffect(() => {
+    if (!api || busy || aiProvider === "trial") return;
+    const trimmedKey = aiApiKey.trim();
+    const sameSavedBase = !!settings?.aiApiKey && settings.aiBaseUrl === aiBaseUrl.trim();
+    const canFetch = aiProvider === "ollama" || isLoopbackBaseUrl(aiBaseUrl) || trimmedKey.length >= 12 || sameSavedBase;
+    if (!canFetch || (aiProvider !== "ollama" && !aiBaseUrl.trim())) return;
+    const sig = `${aiVendor}|${aiProvider}|${aiBaseUrl.trim()}|${trimmedKey ? trimmedKey.slice(-6) : "saved"}`;
+    if (lastFetchedSigRef.current === sig) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled) return;
+      lastFetchedSigRef.current = sig;
+      setLoadingModels(true);
+      setAutoFetchNote("正在自动拉取可用模型…");
+      try {
+        const models = await api.listAIModels({ aiProvider, aiBaseUrl, aiApiKey });
+        if (cancelled) return;
+        if (models.length > 0) {
+          setAvailableModels(models);
+          setAiModel((prev) => pickRecommendedModel(aiVendor, models, prev));
+          setAutoFetchNote(`已自动拉取 ${models.length} 个模型`);
+          setError("");
+        } else {
+          setAutoFetchNote("");
+        }
+      } catch {
+        if (!cancelled) setAutoFetchNote("");
+      } finally {
+        if (!cancelled) setLoadingModels(false);
+      }
+    }, trimmedKey ? 550 : 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [api, busy, aiVendor, aiProvider, aiBaseUrl, aiApiKey, settings?.aiApiKey, settings?.aiBaseUrl]);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const activeProfession = professionPresets.find((item) => item.id === profession);
@@ -2434,47 +2513,74 @@ function SettingsDialog({
             const preset = aiProviders.find((provider) => provider.id === vendor)!;
             setAiVendor(vendor);
             setAvailableModels([]);
-            setAiProvider(vendor === "ollama" ? "ollama" : vendor === "anthropic" ? "anthropic" : "compatible");
-            if (preset.baseUrl) setAiBaseUrl(preset.baseUrl);
+            setAutoFetchNote("");
+            lastFetchedSigRef.current = "";
+            setAiProvider(
+              vendor === "trial"
+                ? "trial"
+                : vendor === "ollama"
+                  ? "ollama"
+                  : vendor === "anthropic"
+                    ? "anthropic"
+                    : "compatible",
+            );
+            setAiBaseUrl(preset.baseUrl);
             if (preset.model) setAiModel(preset.model);
           }} disabled={busy}>
             {aiProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
           </select>
+          {aiVendor === "trial" ? (
+            <div className="trial-ai-card">
+              <div className="hermes-sync-head">
+                <Sparkles size={14} />
+                <strong>内置免费试用已就绪</strong>
+                <span className="v-tag mini verified">免填 Key · 开箱即用</span>
+              </div>
+              <p>
+                无需填写 AI API Key 或联网搜索 Key，直接点下方「保存设置」即可使用「查这句」与「问 Agent」。
+                如需使用自己的额度或切换模型，在上方「模型厂商」选择常用厂商并填入 Key 即可自动拉取模型。
+              </p>
+            </div>
+          ) : <>
           {aiVendor !== "ollama" && <>
-            <label className="field-label" htmlFor="ai-base-url">API Base URL</label>
-            <input id="ai-base-url" value={aiBaseUrl} placeholder="https://api.example.com/v1"
-              onChange={(event) => setAiBaseUrl(event.target.value)} disabled={busy} />
+            <label className="field-label" htmlFor="ai-api-key">
+              AI API Key{isLoopbackBaseUrl(aiBaseUrl) ? "（本机 Magpie 免填，可选）" : ""} {settings?.aiApiKey && <span><Check size={12} />已保存</span>}
+            </label>
+            <input id="ai-api-key" type="password" autoComplete="off"
+              placeholder={isLoopbackBaseUrl(aiBaseUrl) ? "本机网关可直接留空；若有受限网关 Key 可选填" : settings?.aiApiKey ? "留空保留已保存的密钥" : "粘贴该厂商的 API Key 后自动拉取模型"}
+              value={aiApiKey} onChange={(event) => setAiApiKey(event.target.value)} disabled={busy} />
           </>}
-          <label className="field-label" htmlFor="ai-model">模型名称</label>
+          <label className="field-label" htmlFor="ai-model">
+            模型名称 {autoFetchNote && <span>{autoFetchNote}</span>}
+          </label>
           <div className="model-picker">
             {availableModels.length ? <select id="ai-model" value={availableModels.includes(aiModel) ? aiModel : ""}
               onChange={(event) => setAiModel(event.target.value)} disabled={busy}>
               {!availableModels.includes(aiModel) && <option value="">选择模型</option>}
               {availableModels.map((model) => <option key={model} value={model}>{model}</option>)}
-            </select> : <input id="ai-model" value={aiModel} placeholder={aiVendor === "ollama" ? "qwen3.8:27b" : "填写或自动获取模型"}
+            </select> : <input id="ai-model" value={aiModel} placeholder={aiVendor === "ollama" ? "qwen3.8:27b" : "填入 Key 后自动获取，也可手动填写"}
               onChange={(event) => setAiModel(event.target.value)} disabled={busy} />}
             <button type="button" disabled={!api || busy || loadingModels || (aiVendor !== "ollama" && !isLoopbackBaseUrl(aiBaseUrl) && !aiApiKey.trim() && !settings?.aiApiKey)}
               onClick={async () => {
                 if (!api) return;
-                setLoadingModels(true); setError("");
+                setLoadingModels(true); setError(""); setAutoFetchNote("");
                 try {
                   const models = await api.listAIModels({ aiProvider, aiBaseUrl, aiApiKey });
                   if (!models.length) throw new Error(isLoopbackBaseUrl(aiBaseUrl)
                     ? "本地网关暂未返回可用模型，请先在 Magpie 添加并开启至少一个模型服务商。"
                     : "服务没有返回可选择的模型。");
                   setAvailableModels(models);
-                  if (!models.includes(aiModel)) setAiModel(models[0]);
+                  setAiModel((prev) => pickRecommendedModel(aiVendor, models, prev));
+                  setAutoFetchNote(`已拉取 ${models.length} 个模型`);
                 } catch (err) { setError(microphoneError(err)); }
                 finally { setLoadingModels(false); }
               }}>{loadingModels ? "获取中…" : "获取模型"}</button>
           </div>
           {aiVendor !== "ollama" && <>
-            <label className="field-label" htmlFor="ai-api-key">
-              AI API Key{isLoopbackBaseUrl(aiBaseUrl) ? "（本机 Magpie 免填，可选）" : ""} {settings?.aiApiKey && <span><Check size={12} />已保存</span>}
-            </label>
-            <input id="ai-api-key" type="password" autoComplete="off"
-              placeholder={isLoopbackBaseUrl(aiBaseUrl) ? "本机网关可直接留空；若有受限网关 Key 可选填" : settings?.aiApiKey ? "留空保留已保存的密钥" : "API 密钥"}
-              value={aiApiKey} onChange={(event) => setAiApiKey(event.target.value)} disabled={busy} />
+            <label className="field-label" htmlFor="ai-base-url">API Base URL<span>已按厂商自动填入</span></label>
+            <input id="ai-base-url" value={aiBaseUrl} placeholder="https://api.example.com/v1"
+              onChange={(event) => setAiBaseUrl(event.target.value)} disabled={busy} />
+          </>}
           </>}
           <label className="field-label" htmlFor="search-provider">
             查证联网搜索源（支持免费 Tavily） {settings?.searchApiKey && <span><Check size={12} />密钥已就绪</span>}
@@ -2515,8 +2621,8 @@ function SettingsDialog({
               busy ||
               saving ||
               (!aiOnly && !sonioxKey.trim() && !settings?.soniox && !settings?.trial) ||
-              !aiModel.trim() ||
-              (aiProvider !== "ollama" && (!aiBaseUrl.trim() || (!isLoopbackBaseUrl(aiBaseUrl) && !aiApiKey.trim() && !settings?.aiApiKey)))
+              (aiProvider !== "trial" && !aiModel.trim()) ||
+              (aiProvider !== "ollama" && aiProvider !== "trial" && (!aiBaseUrl.trim() || (!isLoopbackBaseUrl(aiBaseUrl) && !aiApiKey.trim() && !settings?.aiApiKey)))
             }
           >
             {saving ? "正在保存…" : "保存设置"}

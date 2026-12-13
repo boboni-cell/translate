@@ -1,14 +1,18 @@
 import { createHash } from "node:crypto";
 import os from "node:os";
 
-const TRIAL_SERVER_URL = process.env.TRIAL_SERVER_URL?.trim() ||
+export const TRIAL_SERVER_URL = process.env.TRIAL_SERVER_URL?.trim() ||
   "https://translate-trial.zhyyyy.workers.dev";
 
-function installationId() {
+export function trialInstallationId() {
   return createHash("sha256")
     .update(`${os.hostname()}:${os.userInfo().username}:translate-trial-v1`)
     .digest("hex")
     .slice(0, 32);
+}
+
+function installationId() {
+  return trialInstallationId();
 }
 
 export type TrialLease = {
