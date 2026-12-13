@@ -249,7 +249,7 @@ function App() {
   const assistant = useAnswerThread(api);
   const [showAssistant, setShowAssistant] = useState(false);
   const [showVerify, setShowVerify] = useState(false);
-  const [rightTab, setRightTab] = useState<"verify" | "assistant">("verify");
+  const [rightTab, setRightTab] = useState<"verify" | "assistant" | "both">("verify");
   const [verifyCards, setVerifyCards] = useState<VerifyCardItem[]>([]);
   const [verifyDepth, setVerifyDepth] = useState<VerifyDepth>("medium");
   const [meetingBrief, setMeetingBrief] = useState<MeetingBrief>({
@@ -708,7 +708,7 @@ function App() {
   ) {
     if (!api || !segment.original.trim()) return;
     const cardId = crypto.randomUUID();
-    const shouldMarkUnseen = extra.autoTriggered === true || verifyCards.length > 0 || !showVerify || rightTab !== "verify";
+    const shouldMarkUnseen = extra.autoTriggered === true || verifyCards.length > 0 || !showVerify || (rightTab !== "verify" && rightTab !== "both");
     const placeholder: VerifyCardItem = {
       id: cardId,
       turnId: segment.id,
@@ -1257,12 +1257,12 @@ function App() {
                   <span>帮我回答</span>
                 </button>
                 <button className={`tool-btn${showVerify ? " active" : ""}`} aria-expanded={showVerify} disabled={!api} onClick={() => {
-                  if (showVerify && rightTab === "verify") {
+                  if (showVerify && (rightTab === "verify" || rightTab === "both")) {
                     setShowVerify(false);
                     if (showAssistant) setRightTab("assistant");
                   } else {
                     setShowVerify(true);
-                    setRightTab("verify");
+                    setRightTab(showAssistant ? "both" : "verify");
                   }
                 }}>
                   <Search size={13} />
@@ -1274,8 +1274,12 @@ function App() {
                   )}
                 </button>
                 <button className={`tool-btn${showAssistant ? " active" : ""}`} aria-expanded={showAssistant} disabled={!api} onClick={() => {
-                  if (showAssistant && (!showVerify || rightTab === "assistant")) closeAssistant();
-                  else { setShowAssistant(true); setRightTab("assistant"); void api?.warmAnswer?.().catch(() => {}); }
+                  if (showAssistant && (!showVerify || rightTab === "assistant" || rightTab === "both")) closeAssistant();
+                  else {
+                    setShowAssistant(true);
+                    setRightTab(showVerify ? "both" : "assistant");
+                    void api?.warmAnswer?.().catch(() => {});
+                  }
                 }}>AI 建议</button>
                 <span className="divider" aria-hidden="true" />
                 <button className="tool-btn" disabled={!api || !hasTranscript || !!summarizing} onClick={() => void requestMeetingSummary("live")}>
@@ -1474,9 +1478,19 @@ function App() {
               const next = clampAssistantSize(layout.dock, size);
               return next === layout[layout.dock] ? layout : { ...layout, [layout.dock]: next };
             })} />}
-          {assistantVisible && <aside id="assistant-panel" className="assistant-pane" aria-label="AI 建议">
+          {assistantVisible && <aside id="assistant-panel" className={`assistant-pane${showVerify && showAssistant && rightTab === "both" ? " split-both" : ""}`} aria-label="AI 建议">
             {showVerify && showAssistant && (
               <div className="pane-tabs" role="tablist" aria-label="右侧栏切换">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightTab === "both"}
+                  className={rightTab === "both" ? "active" : ""}
+                  onClick={() => setRightTab("both")}
+                >
+                  <Layers size={13} />
+                  <span>同时看</span>
+                </button>
                 <button
                   type="button"
                   role="tab"
@@ -1500,83 +1514,87 @@ function App() {
                 </button>
               </div>
             )}
-            {showVerify && (!showAssistant || rightTab === "verify") && <>
-              <div className="assistant-heading">
-                <span><Search size={15} /> 查证栏 · 中韩双语</span>
-                <div className="assistant-heading-actions">
-                  {dockControl}
-                  <button
-                    aria-label="关闭查证栏"
-                    className="icon-button"
-                    onClick={() => {
-                      setShowVerify(false);
-                      if (showAssistant) setRightTab("assistant");
-                    }}
-                  >
-                    <X size={16} />
-                  </button>
+            {showVerify && (!showAssistant || rightTab === "verify" || rightTab === "both") && (
+              <div className="pane-section verify-section">
+                <div className="assistant-heading">
+                  <span><Search size={15} /> 查证栏 · 中韩双语</span>
+                  <div className="assistant-heading-actions">
+                    {(!showAssistant || rightTab !== "both") && dockControl}
+                    <button
+                      aria-label="关闭查证栏"
+                      className="icon-button"
+                      onClick={() => {
+                        setShowVerify(false);
+                        if (showAssistant) setRightTab("assistant");
+                      }}
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <VerifyPanel
-                api={api}
-                cards={verifyCards}
-                ourRole={ourRole}
-                depth={verifyDepth}
-                brief={meetingBrief}
-                onChangeDepth={(nextDepth) => {
-                  setVerifyDepth(nextDepth);
-                  if (api && settings && !busy) {
-                    void api.saveSettings({
-                      sonioxKey: "",
-                      role: settings.role ?? "",
-                      terms: settings.terms ?? "",
-                      aiProvider: settings.aiProvider,
-                      aiBaseUrl: settings.aiBaseUrl,
-                      aiModel: settings.aiModel,
-                      aiApiKey: "",
-                      searchProvider: settings.searchProvider,
-                      searchApiKey: "",
-                      ourRole: ourRole || settings.ourRole || "",
-                      verifyDepth: nextDepth,
-                      customGlossary: settings.customGlossary,
-                    }).then(applySettings).catch(() => {});
-                  }
-                }}
-                onOpenBrief={() => setShowBriefModal(true)}
-                onToggleAutoVerify={(enabled) => {
-                  const next = { ...meetingBrief, autoVerify: enabled, confirmed: true, updatedAt: Date.now() };
-                  setMeetingBrief(next);
-                  void api?.saveMeetingBrief?.(next).catch(() => {});
-                }}
-                onChangeOurRole={setOurRole}
-                onJumpToTurn={jumpToTurn}
-                onFollowUp={followUpCard}
-                onRetry={retryVerifyCard}
-                onMarkAllSeen={() => setVerifyCards((items) => items.map((item) => item.unseen ? { ...item, unseen: false } : item))}
-                onToggleFollowUp={(cardId) => setVerifyCards((items) => items.map((item) => item.id === cardId
-                  ? { ...item, followUpOpen: !item.followUpOpen } : item))}
-              />
-            </>}
-            {showAssistant && (!showVerify || rightTab === "assistant") && <>
-              <div className="assistant-heading">
-                <span><BrainCircuit size={15} /> AI 建议 · 中韩双语</span>
-                <div className="assistant-heading-actions">
-                  {dockControl}
-                  <button aria-label="关闭 AI 建议" className="icon-button" onClick={closeAssistant}><X size={16} /></button>
-                </div>
-              </div>
-              <AnswerEntries entries={assistant.entries} pending={assistant.pending} />
-              <form className="answer-form" onSubmit={(event) => { event.preventDefault(); if (askText.trim()) answerConversation(undefined, askText.trim()); }}>
-                <textarea aria-label="输入现场问题" placeholder="输入问题或继续追问…" rows={2} maxLength={2000} value={askText} onChange={(event) => setAskText(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                      event.preventDefault(); event.currentTarget.form?.requestSubmit();
+                <VerifyPanel
+                  api={api}
+                  cards={verifyCards}
+                  ourRole={ourRole}
+                  depth={verifyDepth}
+                  brief={meetingBrief}
+                  onChangeDepth={(nextDepth) => {
+                    setVerifyDepth(nextDepth);
+                    if (api && settings && !busy) {
+                      void api.saveSettings({
+                        sonioxKey: "",
+                        role: settings.role ?? "",
+                        terms: settings.terms ?? "",
+                        aiProvider: settings.aiProvider,
+                        aiBaseUrl: settings.aiBaseUrl,
+                        aiModel: settings.aiModel,
+                        aiApiKey: "",
+                        searchProvider: settings.searchProvider,
+                        searchApiKey: "",
+                        ourRole: ourRole || settings.ourRole || "",
+                        verifyDepth: nextDepth,
+                        customGlossary: settings.customGlossary,
+                      }).then(applySettings).catch(() => {});
                     }
-                  }} />
-                {assistant.pending ? <button type="button" onClick={assistant.stop}>停止生成</button>
-                  : <button className="primary" type="submit" disabled={!askText.trim()}>发送</button>}
-              </form>
-            </>}
+                  }}
+                  onOpenBrief={() => setShowBriefModal(true)}
+                  onToggleAutoVerify={(enabled) => {
+                    const next = { ...meetingBrief, autoVerify: enabled, confirmed: true, updatedAt: Date.now() };
+                    setMeetingBrief(next);
+                    void api?.saveMeetingBrief?.(next).catch(() => {});
+                  }}
+                  onChangeOurRole={setOurRole}
+                  onJumpToTurn={jumpToTurn}
+                  onFollowUp={followUpCard}
+                  onRetry={retryVerifyCard}
+                  onMarkAllSeen={() => setVerifyCards((items) => items.map((item) => item.unseen ? { ...item, unseen: false } : item))}
+                  onToggleFollowUp={(cardId) => setVerifyCards((items) => items.map((item) => item.id === cardId
+                    ? { ...item, followUpOpen: !item.followUpOpen } : item))}
+                />
+              </div>
+            )}
+            {showAssistant && (!showVerify || rightTab === "assistant" || rightTab === "both") && (
+              <div className="pane-section assistant-section">
+                <div className="assistant-heading">
+                  <span><BrainCircuit size={15} /> AI 建议 · 中韩双语</span>
+                  <div className="assistant-heading-actions">
+                    {dockControl}
+                    <button aria-label="关闭 AI 建议" className="icon-button" onClick={closeAssistant}><X size={16} /></button>
+                  </div>
+                </div>
+                <AnswerEntries entries={assistant.entries} pending={assistant.pending} />
+                <form className="answer-form" onSubmit={(event) => { event.preventDefault(); if (askText.trim()) answerConversation(undefined, askText.trim()); }}>
+                  <textarea aria-label="输入现场问题" placeholder="输入问题或继续追问…" rows={2} maxLength={2000} value={askText} onChange={(event) => setAskText(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                        event.preventDefault(); event.currentTarget.form?.requestSubmit();
+                      }
+                    }} />
+                  {assistant.pending ? <button type="button" onClick={assistant.stop}>停止生成</button>
+                    : <button className="primary" type="submit" disabled={!askText.trim()}>发送</button>}
+                </form>
+              </div>
+            )}
             {meetingSummary && <section className="meeting-summary" aria-label="会议总结">
               <div className="assistant-heading">
                 <span><FileText size={15} /> {meetingSummary.title ?? (meetingSummary.mode === "live" ? "会中总结" : "会后纪要")}</span>
@@ -2308,8 +2326,10 @@ function SettingsDialog({
   }, [api, busy, aiVendor, aiProvider, aiBaseUrl, aiApiKey, settings?.aiApiKey, settings?.aiBaseUrl]);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [termsExpanded, setTermsExpanded] = useState(false);
   const activeProfession = professionPresets.find((item) => item.id === profession);
-  const termCount = terms.split(/[,\n，]/).map((term) => term.trim()).filter(Boolean).length;
+  const termList = terms.split(/[,\n，]/).map((term) => term.trim()).filter(Boolean);
+  const termCount = termList.length;
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!api) return;
@@ -2392,10 +2412,57 @@ function SettingsDialog({
               placeholder="例如：建筑设计、国际贸易、计算机视觉"
               onChange={(e) => setRole(e.target.value)} disabled={busy} />
           </>}
-          <label className="field-label" htmlFor="terms">专业术语（可选） <span>{termCount} 条</span></label>
-          <textarea id="terms" rows={6} maxLength={10000} value={terms}
-            placeholder="每行一个，或用逗号分隔，例如 RAG、Figma、프로덕트 매니저"
-            onChange={(e) => setTerms(e.target.value)} disabled={busy} />
+          <div className="terms-collapse-box">
+            <div className="terms-collapse-head">
+              <label className="field-label" htmlFor="terms">
+                专业术语（可选） <span>{termCount} 条</span>
+              </label>
+              <button
+                type="button"
+                className="terms-toggle-btn"
+                onClick={() => setTermsExpanded((prev) => !prev)}
+              >
+                {termsExpanded ? "收起词库" : `点开查看${termCount > 0 ? ` (${termCount})` : " / 编辑"}`}
+                <ChevronDown size={13} className={termsExpanded ? "rotated" : ""} />
+              </button>
+            </div>
+            {!termsExpanded ? (
+              <div
+                className="terms-chip-preview"
+                role="button"
+                tabIndex={0}
+                aria-label="点开查看专业术语"
+                onClick={() => setTermsExpanded(true)}
+                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setTermsExpanded(true); } }}
+              >
+                {termList.length > 0 ? (
+                  <>
+                    {termList.slice(0, 12).map((item, idx) => (
+                      <span className="terms-chip" key={`${item}-${idx}`}>{item}</span>
+                    ))}
+                    {termList.length > 12 && (
+                      <span className="terms-chip more">+{termList.length - 12} 个词，点开查看</span>
+                    )}
+                  </>
+                ) : (
+                  <span className="terms-empty-hint">暂未添加专业术语，点开填写或选择上方职业词库</span>
+                )}
+              </div>
+            ) : (
+              <div className="terms-expanded-body">
+                {termList.length > 0 && (
+                  <div className="terms-chip-cloud">
+                    {termList.map((item, idx) => (
+                      <span className="terms-chip" key={`${item}-${idx}`}>{item}</span>
+                    ))}
+                  </div>
+                )}
+                <textarea id="terms" rows={5} maxLength={10000} value={terms}
+                  placeholder="每行一个，或用逗号分隔，例如 RAG、Figma、프로덕트 매니저"
+                  onChange={(e) => setTerms(e.target.value)} disabled={busy} />
+              </div>
+            )}
+          </div>
           <p className="modal-note">每行可填一个术语，或用「原词 → 译法」指定中韩译名。开始翻译时，职业背景和术语会发送至 Soniox。</p>
           </>}
           {(magpieInfo?.running || magpieInfo?.cliAvailable) && (

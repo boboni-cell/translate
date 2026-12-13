@@ -17,6 +17,7 @@ test("browser preview is explicit and service settings never start recording", a
   await expect(page.getByRole("dialog")).toBeVisible();
   await expect(page.getByRole("button", { name: "保存设置" })).toBeDisabled();
   await page.getByLabel("职业 / 专业（可选）").selectOption("academic");
+  await page.getByRole("button", { name: "点开查看专业术语" }).click();
   await expect(page.getByLabel("专业术语（可选）")).toHaveValue(/thesis/);
   await page.getByLabel("职业 / 专业（可选）").selectOption("visual");
   await expect(page.getByText("本地专业词库")).toBeVisible();
@@ -392,12 +393,14 @@ test("Electron opens with sandboxed preload and denies start without consent", a
     await page.getByLabel("Soniox API Key").fill("test-not-a-real-key");
     await page.getByLabel("职业 / 专业（可选）").selectOption("custom");
     await page.getByLabel("自定义职业 / 专业名称").fill("AI 产品经理");
+    await page.getByRole("button", { name: "点开查看专业术语" }).click();
     await page.getByLabel("专业术语（可选）").fill("RAG，Figma");
     await page.getByRole("button", { name: "保存设置" }).click();
     await expect(page.getByRole("dialog")).not.toBeVisible();
     await page.getByRole("button", { name: "打开设置" }).click();
     await expect(page.getByLabel("Soniox API Key")).toHaveValue("");
     await expect(page.getByLabel("自定义职业 / 专业名称")).toHaveValue("AI 产品经理");
+    await page.getByRole("button", { name: "点开查看专业术语" }).click();
     await expect(page.getByLabel("专业术语（可选）")).toHaveValue("RAG，Figma");
     await app.evaluate(({ app }, documents) => app.setPath("documents", documents), profile);
     const archived = await page.evaluate(async () => window.desktop!.archiveRecording(new Uint8Array([26, 69, 223, 163]).buffer));
