@@ -1148,3 +1148,43 @@ test("Magpie local gateway keyless connect and Stage 3 per-meeting export with s
   await expect(page.locator(".verify-card")).toHaveCount(0);
   await expect(page.getByText("准备好，开始一段对话")).toBeVisible();
 });
+
+test("model settings reset the key draft when changing provider or API address", async ({ page }) => {
+  await page.addInitScript(() => {
+    const modelLookups: string[] = [];
+    Object.assign(window, {
+      modelLookups,
+      desktop: {
+        settings: async () => ({
+          soniox: true, secureStorage: true,
+          aiProvider: "compatible", aiBaseUrl: "https://api.x.ai/v1", aiModel: "fixture-model", aiApiKey: true,
+        }),
+        onEvent: () => () => {},
+        listAIModels: async (query: { aiBaseUrl: string }) => {
+          modelLookups.push(query.aiBaseUrl);
+          return ["fixture-model"];
+        },
+      },
+    });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /AI 模型/ }).click();
+  const key = page.locator("#ai-api-key");
+  const lookup = page.getByRole("button", { name: "获取模型", exact: true });
+  await expect(page.getByText("已保存", { exact: true })).toBeVisible();
+  await key.fill("fixture-entered-key");
+  await page.getByLabel("模型厂商").selectOption("anthropic");
+  await expect(key).toHaveValue("");
+  await expect(page.getByText("已保存", { exact: true })).toHaveCount(0);
+  await expect(lookup).toBeDisabled();
+  await expect(page.getByRole("button", { name: "保存设置" })).toBeDisabled();
+  await key.fill("fixture-other-key");
+  await page.getByLabel("API Base URL").fill("https://another.example/v1");
+  await expect(key).toHaveValue("");
+  await expect(lookup).toBeDisabled();
+  await key.fill("fixture-correct-key");
+  await expect(page.getByText("已自动拉取 1 个模型")).toBeVisible();
+  const endpoints = await page.evaluate(() => (window as unknown as { modelLookups: string[] }).modelLookups);
+  expect(endpoints).not.toContain("https://api.anthropic.com/v1");
+  expect(endpoints.at(-1)).toBe("https://another.example/v1");
+});

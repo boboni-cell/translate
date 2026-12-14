@@ -15,6 +15,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import { serviceError } from "./translation.js";
+import { modelKeyForEndpoint } from "./model-credentials.js";
 import { sonioxConfig, sonioxContext, SonioxTurns, type SonioxResponse } from "./soniox.js";
 import type { AIModelQuery, AutoVerifyGateRequest, MeetingBrief, MeetingExportInput, Settings, SettingsStatus, SessionEvent, TranslationMode, WorkIndexStatus, WorkAnswer, VerifyDepth, VerifyRequest, VerifyFollowUpRequest } from "./types.js";
 import { createVoiceprint, createVoiceprintFromClips, identifyVoice, prepareSpeakerModel, SpeakerAudio, type Voiceprint } from "./speaker.js";
@@ -767,7 +768,9 @@ void app.whenReady().then(async () => {
       aiProvider: target.summary.provider,
       aiBaseUrl: target.summary.baseUrl,
       aiModel: target.summary.model,
-      aiApiKey: target.apiKey || settings.aiApiKey,
+      aiApiKey: modelKeyForEndpoint({
+        aiProvider: target.summary.provider, aiBaseUrl: target.summary.baseUrl, aiApiKey: target.apiKey ?? "",
+      }, settings),
     };
     await persistSettings(next);
     const modelChanged = settings.aiProvider !== next.aiProvider || settings.aiModel !== next.aiModel ||
@@ -1024,7 +1027,7 @@ void app.whenReady().then(async () => {
     if (!input || !["trial", "ollama", "compatible", "anthropic"].includes(input.aiProvider) ||
       typeof input.aiBaseUrl !== "string" || typeof input.aiApiKey !== "string")
       throw new Error("模型服务配置无效。");
-    const query = { ...input, aiBaseUrl: input.aiBaseUrl.trim(), aiApiKey: input.aiApiKey.trim() || settings.aiApiKey };
+    const query = { ...input, aiBaseUrl: input.aiBaseUrl.trim(), aiApiKey: modelKeyForEndpoint(input, settings) };
     if (query.aiProvider !== "ollama" && query.aiProvider !== "trial") {
       const loopback = isLocalLoopbackUrl(query.aiBaseUrl);
       if (!query.aiApiKey && !loopback) throw new Error("请先填写 API Key。");
@@ -1088,8 +1091,8 @@ void app.whenReady().then(async () => {
       : (settings.searchApiKey ?? "");
     const next: Settings = { sonioxKey: input.sonioxKey.trim() || settings.sonioxKey,
       role: input.role.trim(), terms: input.terms.trim(), aiProvider: input.aiProvider,
-      aiBaseUrl: baseUrl || settings.aiBaseUrl, aiModel: input.aiModel.trim() || settings.aiModel,
-      aiApiKey: input.aiApiKey.trim() || settings.aiApiKey,
+      aiBaseUrl: baseUrl, aiModel: input.aiModel.trim() || settings.aiModel,
+      aiApiKey: modelKeyForEndpoint(input, settings),
       searchProvider, searchApiKey, ourRole, verifyDepth, customGlossary };
     await writeFile(
       settingsPath(),

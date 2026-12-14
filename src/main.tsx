@@ -66,6 +66,7 @@ import { PureRecordingStudio } from "./pure-recording";
 import { MeetingBriefModal } from "./meeting-brief-modal";
 import { GlossaryModal } from "./glossary-modal";
 import { emptyCustomGlossary, findMatchingSlangs } from "../electron/glossary";
+import { sameModelEndpoint } from "../electron/model-credentials";
 declare global {
   interface Window {
     desktop?: DesktopAPI;
@@ -2273,11 +2274,20 @@ function SettingsDialog({
     )?.id ?? "custom";
   };
   const [aiVendor, setAiVendor] = useState(() => resolveVendor(settings));
+  const hasSavedModelKey = Boolean(settings?.aiApiKey && sameModelEndpoint({ aiProvider, aiBaseUrl }, settings));
+  function clearModelDraft() {
+    setAiApiKey("");
+    setAvailableModels([]);
+    setAutoFetchNote("");
+    setLoadingModels(false);
+    lastFetchedSigRef.current = "";
+  }
   useEffect(() => {
     void api?.listHermesProfiles?.().then(setHermesProfiles).catch(() => {});
     void api?.magpieStatus?.().then(setMagpieInfo).catch(() => {});
   }, [api]);
   useEffect(() => {
+    clearModelDraft();
     setRole(settings?.role ?? "");
     setProfession(professionPresets.find((item) => item.name === settings?.role)?.id ?? "custom");
     setTerms(settings?.terms ?? "");
@@ -2291,10 +2301,9 @@ function SettingsDialog({
   useEffect(() => {
     if (!api || busy || aiProvider === "trial") return;
     const trimmedKey = aiApiKey.trim();
-    const sameSavedBase = !!settings?.aiApiKey && settings.aiBaseUrl === aiBaseUrl.trim();
-    const canFetch = aiProvider === "ollama" || isLoopbackBaseUrl(aiBaseUrl) || trimmedKey.length >= 12 || sameSavedBase;
+    const canFetch = aiProvider === "ollama" || isLoopbackBaseUrl(aiBaseUrl) || trimmedKey.length >= 12 || hasSavedModelKey;
     if (!canFetch || (aiProvider !== "ollama" && !aiBaseUrl.trim())) return;
-    const sig = `${aiVendor}|${aiProvider}|${aiBaseUrl.trim()}|${trimmedKey ? trimmedKey.slice(-6) : "saved"}`;
+    const sig = `${aiVendor}|${aiProvider}|${aiBaseUrl.trim()}|${trimmedKey ? "entered" : "saved"}`;
     if (lastFetchedSigRef.current === sig) return;
     let cancelled = false;
     const timer = window.setTimeout(async () => {
@@ -2323,7 +2332,7 @@ function SettingsDialog({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [api, busy, aiVendor, aiProvider, aiBaseUrl, aiApiKey, settings?.aiApiKey, settings?.aiBaseUrl]);
+  }, [api, busy, aiVendor, aiProvider, aiBaseUrl, aiApiKey, hasSavedModelKey]);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [termsExpanded, setTermsExpanded] = useState(false);
@@ -2489,6 +2498,7 @@ function SettingsDialog({
                   disabled={busy}
                   className={`hermes-profile-btn${aiBaseUrl === magpieInfo.baseUrl ? " active" : ""}`}
                   onClick={() => {
+                    clearModelDraft();
                     setAiVendor("magpie");
                     setAiProvider("compatible");
                     setAiBaseUrl(magpieInfo.baseUrl);
@@ -2579,9 +2589,7 @@ function SettingsDialog({
             const vendor = event.target.value as typeof aiProviders[number]["id"];
             const preset = aiProviders.find((provider) => provider.id === vendor)!;
             setAiVendor(vendor);
-            setAvailableModels([]);
-            setAutoFetchNote("");
-            lastFetchedSigRef.current = "";
+            clearModelDraft();
             setAiProvider(
               vendor === "trial"
                 ? "trial"
@@ -2611,11 +2619,11 @@ function SettingsDialog({
           ) : <>
           {aiVendor !== "ollama" && <>
             <label className="field-label" htmlFor="ai-api-key">
-              AI API Key{isLoopbackBaseUrl(aiBaseUrl) ? "（本机 Magpie 免填，可选）" : ""} {settings?.aiApiKey && <span><Check size={12} />已保存</span>}
+              AI API Key{isLoopbackBaseUrl(aiBaseUrl) ? "（本机 Magpie 免填，可选）" : ""} {hasSavedModelKey && <span><Check size={12} />已保存</span>}
             </label>
             <input id="ai-api-key" type="password" autoComplete="off"
-              placeholder={isLoopbackBaseUrl(aiBaseUrl) ? "本机网关可直接留空；若有受限网关 Key 可选填" : settings?.aiApiKey ? "留空保留已保存的密钥" : "粘贴该厂商的 API Key 后自动拉取模型"}
-              value={aiApiKey} onChange={(event) => setAiApiKey(event.target.value)} disabled={busy} />
+              placeholder={isLoopbackBaseUrl(aiBaseUrl) ? "本机网关可直接留空；若有受限网关 Key 可选填" : hasSavedModelKey ? "留空保留已保存的密钥" : "粘贴该厂商的 API Key 后自动拉取模型"}
+              value={aiApiKey} onChange={(event) => { lastFetchedSigRef.current = ""; setAiApiKey(event.target.value); }} disabled={busy} />
           </>}
           <label className="field-label" htmlFor="ai-model">
             模型名称 {autoFetchNote && <span>{autoFetchNote}</span>}
@@ -2627,7 +2635,7 @@ function SettingsDialog({
               {availableModels.map((model) => <option key={model} value={model}>{model}</option>)}
             </select> : <input id="ai-model" value={aiModel} placeholder={aiVendor === "ollama" ? "qwen3.8:27b" : "填入 Key 后自动获取，也可手动填写"}
               onChange={(event) => setAiModel(event.target.value)} disabled={busy} />}
-            <button type="button" disabled={!api || busy || loadingModels || (aiVendor !== "ollama" && !isLoopbackBaseUrl(aiBaseUrl) && !aiApiKey.trim() && !settings?.aiApiKey)}
+            <button type="button" disabled={!api || busy || loadingModels || (aiVendor !== "ollama" && !isLoopbackBaseUrl(aiBaseUrl) && !aiApiKey.trim() && !hasSavedModelKey)}
               onClick={async () => {
                 if (!api) return;
                 setLoadingModels(true); setError(""); setAutoFetchNote("");
@@ -2646,7 +2654,7 @@ function SettingsDialog({
           {aiVendor !== "ollama" && <>
             <label className="field-label" htmlFor="ai-base-url">API Base URL<span>已按厂商自动填入</span></label>
             <input id="ai-base-url" value={aiBaseUrl} placeholder="https://api.example.com/v1"
-              onChange={(event) => setAiBaseUrl(event.target.value)} disabled={busy} />
+              onChange={(event) => { clearModelDraft(); setAiBaseUrl(event.target.value); }} disabled={busy} />
           </>}
           </>}
           <label className="field-label" htmlFor="search-provider">
@@ -2689,7 +2697,7 @@ function SettingsDialog({
               saving ||
               (!aiOnly && !sonioxKey.trim() && !settings?.soniox && !settings?.trial) ||
               (aiProvider !== "trial" && !aiModel.trim()) ||
-              (aiProvider !== "ollama" && aiProvider !== "trial" && (!aiBaseUrl.trim() || (!isLoopbackBaseUrl(aiBaseUrl) && !aiApiKey.trim() && !settings?.aiApiKey)))
+              (aiProvider !== "ollama" && aiProvider !== "trial" && (!aiBaseUrl.trim() || (!isLoopbackBaseUrl(aiBaseUrl) && !aiApiKey.trim() && !hasSavedModelKey)))
             }
           >
             {saving ? "正在保存…" : "保存设置"}
