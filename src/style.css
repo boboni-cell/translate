@@ -7067,3 +7067,101 @@ svg {
 .terms-expanded-body textarea {
   margin: 0;
 }
+
+/* ===== 品牌方会议 · 限定搜索来源 ===== */
+.verify-scope-pill {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 29px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid #fbcfe8;
+  background: #fdf2f8;
+  color: #9d174d;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.v-tag.scope-tag {
+  background: #fdf2f8;
+  color: #9d174d;
+}
+
+.verify-block.community {
+  border-left: 3px solid #f9a8d4;
+  padding-left: 9px;
+}
+
+.verify-source-group + .verify-source-group {
+  margin-top: 8px;
+}
+
+.v-source-badge.community {
+  background: #fdf2f8;
+  color: #9d174d;
+}
+
+.verify-no-source.scoped {
+  flex-wrap: wrap;
+  align-items: center;
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
+
+.verify-widen-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid #f59e0b;
+  background: #fff;
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.brief-scope-body {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.brief-scope-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.brief-source-editor summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.brief-source-rows {
+  display: grid;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+  margin: 8px 0;
+}
+
+.brief-source-row {
+  display: grid;
+  grid-template-columns: minmax(70px, 1fr) minmax(140px, 2fr) 96px 28px;
+  gap: 6px;
+  align-items: center;
+}
+
+@media (max-width: 720px) {
+  .brief-scope-grid {
+    grid-template-columns: 1fr;
+  }
+}

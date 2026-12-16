@@ -260,6 +260,9 @@ function App() {
     ourBoundary: "",
     confirmed: false,
     autoVerify: false,
+    sourceMode: "open",
+    brandName: "",
+    brandDomains: [],
     updatedAt: 0,
   });
   const [ourRole, setOurRole] = useState("");
@@ -651,6 +654,8 @@ function App() {
       autoTriggered?: boolean;
       preplannedCategory?: VerifyCategory;
       preplannedQueries?: string[];
+      /** 品牌会里点「扩大到全网」时为 true，这一次不限定来源。 */
+      widenToWeb?: boolean;
     } = {},
   ) {
     if (!api?.verifyUtterance) {
@@ -688,6 +693,9 @@ function App() {
               ourBoundary: meetingBrief.ourBoundary,
             }
           : undefined,
+        sourceScope: meetingBrief.sourceMode === "brand" && !extra.widenToWeb
+          ? { mode: "brand", brandName: meetingBrief.brandName, brandDomains: meetingBrief.brandDomains }
+          : undefined,
       });
       setVerifyCards((items) => items.map((item) => item.id === cardId
         ? { ...item, pending: false, error: undefined, result, unseen: true }
@@ -704,6 +712,7 @@ function App() {
       autoTriggered?: boolean;
       preplannedCategory?: VerifyCategory;
       preplannedQueries?: string[];
+      widenToWeb?: boolean;
     } = {},
   ) {
     if (!api || !segment.original.trim()) return;
@@ -742,6 +751,18 @@ function App() {
         confidence: 1,
       },
       { depth: verifyDepth, autoTriggered: card.autoTriggered },
+    );
+  }
+  function widenVerifyCard(card: VerifyCardItem) {
+    verifySegment(
+      {
+        id: card.turnId,
+        original: card.triggerOriginal,
+        translation: card.triggerTranslation,
+        timestamp: card.timestamp,
+        confidence: 1,
+      },
+      { widenToWeb: true },
     );
   }
   async function followUpCard(cardId: string, question: string, forceSearch: boolean) {
@@ -1567,6 +1588,7 @@ function App() {
                   onJumpToTurn={jumpToTurn}
                   onFollowUp={followUpCard}
                   onRetry={retryVerifyCard}
+                  onWiden={widenVerifyCard}
                   onMarkAllSeen={() => setVerifyCards((items) => items.map((item) => item.unseen ? { ...item, unseen: false } : item))}
                   onToggleFollowUp={(cardId) => setVerifyCards((items) => items.map((item) => item.id === cardId
                     ? { ...item, followUpOpen: !item.followUpOpen } : item))}
@@ -1823,6 +1845,7 @@ function App() {
           brief={meetingBrief}
           folder={settings?.workSource}
           workIndex={settings?.workIndex}
+          scopedSources={settings?.scopedSources}
           onClose={() => setShowBriefModal(false)}
           onSettingsUpdated={applySettings}
           onSaveBrief={async (next) => {

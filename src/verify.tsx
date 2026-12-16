@@ -3,6 +3,7 @@ import {
   ArrowDown,
   CornerUpLeft,
   ExternalLink,
+  Globe,
   Layers,
   MessageSquarePlus,
   Search,
@@ -58,6 +59,7 @@ function tagClass(tag: string) {
   if (tag === "存在差异") return "conflict";
   if (tag === "弱档" || tag === "中档" || tag === "强档") return "depth-tag";
   if (tag === "自动查证") return "auto-tag";
+  if (tag === "限定来源") return "scope-tag";
   return "neutral";
 }
 
@@ -84,6 +86,7 @@ export function VerifyPanel({
   onJumpToTurn,
   onFollowUp,
   onRetry,
+  onWiden,
   onMarkAllSeen,
   onToggleFollowUp,
 }: {
@@ -99,6 +102,7 @@ export function VerifyPanel({
   onJumpToTurn: (turnId: string) => void;
   onFollowUp: (cardId: string, question: string, forceSearch: boolean) => Promise<void>;
   onRetry: (card: VerifyCardItem) => void;
+  onWiden?: (card: VerifyCardItem) => void;
   onMarkAllSeen: () => void;
   onToggleFollowUp: (cardId: string) => void;
 }) {
@@ -145,6 +149,17 @@ export function VerifyPanel({
             <Zap size={12} />
             <span>{brief?.autoVerify && brief?.confirmed ? "自动查证中" : "自动查证：关"}</span>
           </button>
+          {brief?.sourceMode === "brand" && (
+            <button
+              type="button"
+              className="verify-scope-pill"
+              onClick={onOpenBrief}
+              title="品牌方会议：只搜小红书、Naver、天猫淘宝、品牌官网等来源。点击修改。"
+            >
+              <Globe size={12} />
+              <span>品牌会 · 限定来源</span>
+            </button>
+          )}
         </div>
 
         <div className="verify-controls-row">
@@ -235,6 +250,7 @@ export function VerifyPanel({
               onJumpToTurn={onJumpToTurn}
               onFollowUp={onFollowUp}
               onRetry={onRetry}
+              onWiden={onWiden}
               onToggleFollowUp={onToggleFollowUp}
             />
           ))
@@ -259,6 +275,7 @@ function VerifyCard({
   onJumpToTurn,
   onFollowUp,
   onRetry,
+  onWiden,
   onToggleFollowUp,
 }: {
   api?: DesktopAPI;
@@ -266,6 +283,7 @@ function VerifyCard({
   onJumpToTurn: (turnId: string) => void;
   onFollowUp: (cardId: string, question: string, forceSearch: boolean) => Promise<void>;
   onRetry: (card: VerifyCardItem) => void;
+  onWiden?: (card: VerifyCardItem) => void;
   onToggleFollowUp: (cardId: string) => void;
 }) {
   const [question, setQuestion] = useState("");
@@ -282,6 +300,38 @@ function VerifyCard({
     } catch (err) {
       setLinkError(microphoneError(err));
     }
+  }
+
+  function renderSourceList(list: VerifySource[]) {
+    return (
+      <ul className="verify-source-list">
+        {list.map((source) => (
+          <li key={source.url}>
+            <button
+              type="button"
+              className="verify-source-link"
+              onClick={() => void openSource(source)}
+              title={source.url}
+            >
+              {source.sourceLabel ? (
+                <span className={`v-source-badge ${source.sourceRole === "community" ? "community" : ""}`}>
+                  {source.sourceRole !== "community" && <ShieldCheck size={11} />}
+                  {source.sourceLabel}
+                </span>
+              ) : source.official && (
+                <span className="v-source-badge">
+                  <ShieldCheck size={11} />
+                  官方
+                </span>
+              )}
+              <span className="v-source-title">{source.title}</span>
+              <span className="v-source-domain">{source.domain}</span>
+              <ExternalLink size={11} />
+            </button>
+          </li>
+        ))}
+      </ul>
+    );
   }
 
   async function submitFollowUp(event: React.FormEvent) {
@@ -416,6 +466,14 @@ function VerifyCard({
             </section>
           )}
 
+          {(result.communityZh || result.communityKo) && (
+            <section className="verify-block community" aria-label="市场口碑">
+              <div className="verify-block-label">市场口碑（达人/用户说法，非核实依据）· 시장 반응</div>
+              {result.communityZh && <p className="verify-zh" lang="zh">{result.communityZh}</p>}
+              {result.communityKo && <p className="verify-ko" lang="ko">{result.communityKo}</p>}
+            </section>
+          )}
+
           <section className="verify-block">
             <div className="verify-block-label">对我方影响 · 당사 영향</div>
             <p className="verify-zh" lang="zh">{result.impactZh}</p>
@@ -429,41 +487,50 @@ function VerifyCard({
           </section>
 
           <section className="verify-sources">
-            <div className="verify-block-label">
-              来源链接（{result.sources.length}）
-            </div>
-            {result.sources.length > 0 ? (
-              <ul className="verify-source-list">
-                {result.sources.map((source) => (
-                  <li key={source.url}>
-                    <button
-                      type="button"
-                      className="verify-source-link"
-                      onClick={() => void openSource(source)}
-                      title={source.url}
-                    >
-                      {source.official && (
-                        <span className="v-source-badge">
-                          <ShieldCheck size={11} />
-                          官方
-                        </span>
-                      )}
-                      <span className="v-source-title">{source.title}</span>
-                      <span className="v-source-domain">{source.domain}</span>
-                      <ExternalLink size={11} />
-                    </button>
-                  </li>
-                ))}
-              </ul>
+            {result.sourceScope ? (
+              <>
+                {[
+                  { role: "official", label: "官方依据" },
+                  { role: "community", label: "市场口碑" },
+                ].map((group) => {
+                  const list = result.sources.filter((source) => (source.sourceRole ?? (source.official ? "official" : "community")) === group.role);
+                  if (!list.length) return null;
+                  return (
+                    <div key={group.role} className={`verify-source-group ${group.role}`}>
+                      <div className="verify-block-label">{group.label}（{list.length}）</div>
+                      {renderSourceList(list)}
+                    </div>
+                  );
+                })}
+                {(result.scopeEmpty || result.sources.length === 0) && (
+                  <div className="verify-no-source scoped">
+                    <ShieldAlert size={13} />
+                    <span>限定来源（小红书、Naver、天猫淘宝、品牌官网等）内未查到相关内容。</span>
+                    {onWiden && (
+                      <button type="button" className="verify-widen-btn" onClick={() => onWiden(card)}>
+                        <Globe size={12} />
+                        <span>扩大到全网再查</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </>
             ) : (
-              <div className="verify-no-source">
-                <ShieldAlert size={13} />
-                <span>
-                  {result.category === "policy"
-                    ? "未检索到政府、监管机构或平台官方依据，已标为「未核实」（不代表不允许）。"
-                    : "暂无可核实的外部链接来源，已标为「未核实」。"}
-                </span>
-              </div>
+              <>
+                <div className="verify-block-label">
+                  来源链接（{result.sources.length}）
+                </div>
+                {result.sources.length > 0 ? renderSourceList(result.sources) : (
+                  <div className="verify-no-source">
+                    <ShieldAlert size={13} />
+                    <span>
+                      {result.category === "policy"
+                        ? "未检索到政府、监管机构或平台官方依据，已标为「未核实」（不代表不允许）。"
+                        : "暂无可核实的外部链接来源，已标为「未核实」。"}
+                    </span>
+                  </div>
+                )}
+              </>
             )}
             {linkError && <p className="form-error">{linkError}</p>}
             {result.searchQueries.length > 0 && (

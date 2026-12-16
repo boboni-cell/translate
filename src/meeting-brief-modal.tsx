@@ -3,7 +3,9 @@ import {
   BookMarked,
   Check,
   FolderOpen,
+  Globe,
   Plus,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Target,
@@ -12,16 +14,23 @@ import {
 import type {
   DesktopAPI,
   MeetingBrief,
+  ScopedSourceEntry,
   SettingsStatus,
   WorkIndexStatus,
 } from "../electron/types";
 import { microphoneError } from "./audio";
+import { DEFAULT_SCOPED_SOURCES } from "../electron/scoped-sources";
+
+function splitDomains(text: string): string[] {
+  return [...new Set(text.split(/[\s,，、;；]+/).map((item) => item.trim()).filter(Boolean))].slice(0, 5);
+}
 
 export function MeetingBriefModal({
   api,
   brief,
   folder,
   workIndex,
+  scopedSources,
   onClose,
   onSaveBrief,
   onSettingsUpdated,
@@ -31,6 +40,7 @@ export function MeetingBriefModal({
   brief: MeetingBrief;
   folder?: string;
   workIndex?: WorkIndexStatus;
+  scopedSources?: ScopedSourceEntry[];
   onClose: () => void;
   onSaveBrief: (next: MeetingBrief) => Promise<void>;
   onSettingsUpdated: (next: SettingsStatus) => void;
@@ -43,6 +53,13 @@ export function MeetingBriefModal({
   const [ourEntity, setOurEntity] = useState(brief.ourEntity);
   const [ourBoundary, setOurBoundary] = useState(brief.ourBoundary);
   const [autoVerify, setAutoVerify] = useState(brief.autoVerify);
+  const [brandMode, setBrandMode] = useState(brief.sourceMode === "brand");
+  const [brandName, setBrandName] = useState(brief.brandName ?? "");
+  const [brandDomainsText, setBrandDomainsText] = useState((brief.brandDomains ?? []).join(", "));
+  const [findingSite, setFindingSite] = useState(false);
+  const [siteNote, setSiteNote] = useState("");
+  const [sources, setSources] = useState<ScopedSourceEntry[]>(() => (scopedSources?.length ? scopedSources : DEFAULT_SCOPED_SOURCES).map((entry) => ({ ...entry })));
+  const [sourcesDirty, setSourcesDirty] = useState(false);
   const [selectingFolder, setSelectingFolder] = useState(false);
   const [extracting, setExtracting] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -77,6 +94,8 @@ export function MeetingBriefModal({
       setExtractedTerms(extracted.extractedTerms);
       if (extracted.ourEntity && !ourEntity.trim()) setOurEntity(extracted.ourEntity);
       if (extracted.ourBoundary && !ourBoundary.trim()) setOurBoundary(extracted.ourBoundary);
+      if (extracted.brandName && !brandName.trim()) setBrandName(extracted.brandName);
+      if (extracted.brandDomains?.length && !brandDomainsText.trim()) setBrandDomainsText(extracted.brandDomains.join(", "));
       setAutoVerify(true);
       setImportedTerms(false);
     } catch (err) {
@@ -93,11 +112,40 @@ export function MeetingBriefModal({
     setNewFocus("");
   }
 
+  async function findOfficialSite() {
+    if (!api?.findBrandOfficialSites || !brandName.trim() || findingSite) return;
+    setFindingSite(true);
+    setSiteNote("");
+    try {
+      const found = await api.findBrandOfficialSites(brandName.trim());
+      if (found.length) {
+        setBrandDomainsText(found.join(", "));
+        setSiteNote("已按品牌名搜索并结合项目文件夹找到官网，请确认是否正确。");
+      } else {
+        setSiteNote("没找到能确定的官网，请手动填写。");
+      }
+    } catch (err) {
+      setSiteNote(microphoneError(err));
+    } finally {
+      setFindingSite(false);
+    }
+  }
+
+  function updateSource(index: number, patch: Partial<ScopedSourceEntry>) {
+    setSources((prev) => prev.map((entry, i) => i === index ? { ...entry, ...patch } : entry));
+    setSourcesDirty(true);
+  }
+
   async function handleConfirm(event: React.FormEvent) {
     event.preventDefault();
     setSaving(true);
     setError("");
     try {
+      if (sourcesDirty && api?.saveScopedSources) {
+        const cleaned = sources.filter((entry) => entry.domain.trim());
+        onSettingsUpdated(await api.saveScopedSources(cleaned));
+        setSourcesDirty(false);
+      }
       await onSaveBrief({
         folder: activeFolder,
         topic: topic.trim(),
@@ -107,6 +155,9 @@ export function MeetingBriefModal({
         ourBoundary: ourBoundary.trim(),
         confirmed: true,
         autoVerify,
+        sourceMode: brandMode ? "brand" : "open",
+        brandName: brandName.trim(),
+        brandDomains: splitDomains(brandDomainsText),
         updatedAt: Date.now(),
       });
       onClose();
@@ -297,6 +348,135 @@ export function MeetingBriefModal({
             <p className="wb-subtle-note">
               声纹不确定发言人时，字幕归属会标为「未确认」，不会盲猜是谁说的，但卡片的「对我方影响与建议」仍严格按此处确认的我方立场生成。
             </p>
+          </div>
+
+          <div className="wb-section-card brief-scope-card">
+            <label className="wb-toggle-card">
+              <input
+                type="checkbox"
+                checked={brandMode}
+                onChange={(e) => setBrandMode(e.target.checked)}
+              />
+              <div className="wb-toggle-copy">
+                <strong>4. 品牌方会议：查证只搜指定来源</strong>
+                <span>
+                  勾上后，查证只搜下方列表里的平台和品牌官网。政策法规问题另外放行政府网站；达人和用户内容只算「市场口碑」，不作为核实依据；查不到时卡片上可以一键扩大到全网。
+                </span>
+              </div>
+            </label>
+
+            {brandMode && (
+              <div className="brief-scope-body">
+                <div className="brief-scope-grid">
+                  <div>
+                    <label className="field-label" htmlFor="brief-brand-name">品牌名（中/韩文名 + 英文名更准）</label>
+                    <div className="wb-add-row">
+                      <input
+                        id="brief-brand-name"
+                        type="text"
+                        maxLength={60}
+                        placeholder="例如：메디킹덤 MEDIKINGDOM"
+                        value={brandName}
+                        onChange={(e) => setBrandName(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="ai-assist-button"
+                        disabled={!api?.findBrandOfficialSites || !brandName.trim() || findingSite}
+                        onClick={() => void findOfficialSite()}
+                      >
+                        <Globe size={13} />
+                        <span>{findingSite ? "查找中…" : "自动找官网"}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="field-label" htmlFor="brief-brand-domains">品牌官网（可填多个，用逗号分开）</label>
+                    <input
+                      id="brief-brand-domains"
+                      type="text"
+                      maxLength={300}
+                      placeholder="例如：medikingdom.co.kr"
+                      value={brandDomainsText}
+                      onChange={(e) => setBrandDomainsText(e.target.value)}
+                    />
+                  </div>
+                </div>
+                {siteNote && <p className="wb-subtle-note">{siteNote}</p>}
+
+                <details className="brief-source-editor">
+                  <summary>可搜索的平台（{sources.length}）· 可增删，所有品牌会共用</summary>
+                  <p className="wb-subtle-note">
+                    域名包含它的所有子域名；同一网站下更具体的域名优先，例如 pgy.xiaohongshu.com 算「蒲公英 · 官方依据」，其余小红书笔记算「市场口碑」。
+                  </p>
+                  <div className="brief-source-rows">
+                    {sources.map((entry, index) => (
+                      <div key={index} className="brief-source-row">
+                        <input
+                          type="text"
+                          aria-label="来源名称"
+                          maxLength={24}
+                          placeholder="名称"
+                          value={entry.label}
+                          onChange={(e) => updateSource(index, { label: e.target.value })}
+                        />
+                        <input
+                          type="text"
+                          aria-label="域名"
+                          maxLength={120}
+                          placeholder="域名，例如 xiaohongshu.com"
+                          value={entry.domain}
+                          onChange={(e) => updateSource(index, { domain: e.target.value })}
+                        />
+                        <select
+                          aria-label="来源类别"
+                          value={entry.role}
+                          onChange={(e) => updateSource(index, { role: e.target.value === "official" ? "official" : "community" })}
+                        >
+                          <option value="official">官方依据</option>
+                          <option value="community">市场口碑</option>
+                        </select>
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label={`移除 ${entry.label || entry.domain}`}
+                          onClick={() => {
+                            setSources((prev) => prev.filter((_, i) => i !== index));
+                            setSourcesDirty(true);
+                          }}
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="wb-inline-actions">
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => {
+                        setSources((prev) => [...prev, { label: "", domain: "", role: "community" }]);
+                        setSourcesDirty(true);
+                      }}
+                    >
+                      <Plus size={13} />
+                      <span>添加平台</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      onClick={() => {
+                        setSources(DEFAULT_SCOPED_SOURCES.map((entry) => ({ ...entry })));
+                        setSourcesDirty(true);
+                      }}
+                    >
+                      <RotateCcw size={13} />
+                      <span>恢复默认</span>
+                    </button>
+                  </div>
+                </details>
+              </div>
+            )}
           </div>
 
           <label className="wb-toggle-card">

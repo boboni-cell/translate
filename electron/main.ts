@@ -24,7 +24,8 @@ import { analyzeConversation, askWorkQuestion, listAIModels, resetMagpieSessionI
 import { endTrialLease, requestTrialLease, type TrialLease } from "./trial.js";
 import { mergeRecordingGlossary, RecordedMeeting, speakerSampleWav } from "./recording-review.js";
 import { readRecordingPcm, transcribeRecording } from "./work-files.js";
-import { verifyUtterance, followUpVerification, gateAutoVerification } from "./verify.js";
+import { verifyUtterance, followUpVerification, gateAutoVerification, normalizeScopedSources } from "./verify.js";
+import { findBrandOfficialSites } from "./brand-site.js";
 import { applyAsrFixes, emptyCustomGlossary, normalizeCustomGlossary } from "./glossary.js";
 import { discoverHermesProfiles, discoverTavilyKeyFromEnv, hasLocalHermes } from "./hermes.js";
 import { defaultMeetingBrief, extractMeetingBriefFromWork, normalizeMeetingBrief } from "./meeting-brief.js";
@@ -266,6 +267,7 @@ const status = (): SettingsStatus => ({
   ourRole: settings.ourRole ?? "",
   verifyDepth: settings.verifyDepth ?? "medium",
   customGlossary: normalizeCustomGlossary(settings.customGlossary),
+  scopedSources: normalizeScopedSources(settings.scopedSources),
   hermesAvailable: hasLocalHermes(),
 });
 function publishWorkIndex() {
@@ -374,6 +376,19 @@ function connectedIndex() {
   if (!workSource) throw new Error("请先选择工作记录文件夹。");
   if (workSource.status.state !== "ready") throw new Error(workSource.status.message ?? "正在建立资料索引，请稍候。");
   return workSource.index;
+}
+/** 给官网核对用的项目资料文本：最近文件摘要 + 与品牌名相关的片段（只在本机使用，不上传）。 */
+function brandFolderText(brandName: string): string {
+  if (!workSource || workSource.status.state !== "ready") return "";
+  try {
+    const parts: string[] = [];
+    try { parts.push(...workSource.index.latest().sections.map((sec) => sec.content)); } catch { /* empty folder */ }
+    const related = workSource.index.search(`${brandName} 官网 홈페이지 website www http`, true);
+    if (related) parts.push(...related.sections.map((sec) => sec.content));
+    return parts.join("\n").slice(0, 200_000);
+  } catch {
+    return "";
+  }
 }
 function ensureAIConfigured() {
   if (settings.aiProvider !== "ollama" && settings.aiProvider !== "trial" && !settings.aiApiKey && !isLocalLoopbackUrl(settings.aiBaseUrl))
@@ -832,13 +847,32 @@ void app.whenReady().then(async () => {
   handle("brief:extract", async () => {
     const context = connectedIndex().latest();
     const extracted = await extractMeetingBriefFromWork(context, settings);
+    const brandName = extracted.brandName || meetingBrief.brandName;
+    let brandDomains = meetingBrief.brandName === brandName ? meetingBrief.brandDomains : [];
+    if (brandName && !brandDomains.length) {
+      brandDomains = await findBrandOfficialSites(brandName, settings, brandFolderText(brandName)).catch(() => []);
+    }
     const merged: MeetingBrief = {
       ...extracted,
       ourEntity: extracted.ourEntity || meetingBrief.ourEntity,
       ourBoundary: extracted.ourBoundary || meetingBrief.ourBoundary,
+      sourceMode: meetingBrief.sourceMode,
+      brandName,
+      brandDomains,
     };
     await persistMeetingBrief(merged);
     return merged;
+  });
+  handle("brief:find-official-site", async (input: unknown) => {
+    if (typeof input !== "string" || !input.trim() || input.length > 60) throw new Error("请输入 1–60 字的品牌名。");
+    return findBrandOfficialSites(input.trim(), settings, brandFolderText(input.trim()));
+  });
+  handle("search-sources:save", async (input: unknown) => {
+    if (!Array.isArray(input) || input.length > 100) throw new Error("来源列表格式无效。");
+    const next: Settings = { ...settings, scopedSources: normalizeScopedSources(input) };
+    await persistSettings(next);
+    settings = next;
+    return status();
   });
   handle("verify:follow-up", async (input: unknown) => {
     const req = input as VerifyFollowUpRequest;
@@ -1090,7 +1124,8 @@ void app.whenReady().then(async () => {
       role: input.role.trim(), terms: input.terms.trim(), aiProvider: input.aiProvider,
       aiBaseUrl: baseUrl || settings.aiBaseUrl, aiModel: input.aiModel.trim() || settings.aiModel,
       aiApiKey: input.aiApiKey.trim() || settings.aiApiKey,
-      searchProvider, searchApiKey, ourRole, verifyDepth, customGlossary };
+      searchProvider, searchApiKey, ourRole, verifyDepth, customGlossary,
+      scopedSources: input.scopedSources ? normalizeScopedSources(input.scopedSources) : settings.scopedSources };
     await writeFile(
       settingsPath(),
       safeStorage.encryptString(JSON.stringify(next)),

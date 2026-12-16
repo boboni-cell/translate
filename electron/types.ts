@@ -40,7 +40,29 @@ export interface MeetingBrief {
   ourBoundary: string;
   confirmed: boolean;
   autoVerify: boolean;
+  /** "open" = 全网搜索；"brand" = 品牌方会议，只搜小红书、Naver、天猫/淘宝和品牌官网。 */
+  sourceMode: SourceMode;
+  /** 品牌名，用来自动查找官网。 */
+  brandName: string;
+  /** 品牌官网域名（例如 brand.co.kr），品牌方会议模式下才使用。 */
+  brandDomains: string[];
   updatedAt: number;
+}
+
+export type SourceMode = "open" | "brand";
+/** official = 官方依据（官网、平台规则、电商旗舰店等）；community = 市场口碑（达人笔记、博客、短视频）。 */
+export type SourceRole = "official" | "community";
+export interface ScopedSourceEntry {
+  /** 卡片上显示的来源名，例如「小红书」「蒲公英」。 */
+  label: string;
+  /** 域名，包含其所有子域名，例如 xiaohongshu.com。 */
+  domain: string;
+  role: SourceRole;
+}
+export interface SourceScope {
+  mode: SourceMode;
+  brandName?: string;
+  brandDomains: string[];
 }
 
 export interface HermesProfileSummary {
@@ -111,6 +133,8 @@ export interface Settings {
   searchProvider?: SearchProvider; searchApiKey?: string; ourRole?: string;
   verifyDepth?: VerifyDepth;
   customGlossary?: CustomGlossary;
+  /** 品牌方会议模式可搜索的平台列表，用户可增删。 */
+  scopedSources?: ScopedSourceEntry[];
 }
 export type VerifyCategory = "policy" | "price" | "knowledge" | "other";
 export type VerifyStatus = "verified" | "unverified" | "needs_confirm" | "conflict";
@@ -120,6 +144,9 @@ export interface VerifySource {
   domain: string;
   snippet: string;
   official: boolean;
+  /** 品牌方会议模式下的来源名（例如「小红书」）和类别，用于卡片标注与分组。 */
+  sourceLabel?: string;
+  sourceRole?: SourceRole;
   fetchedAt: number;
 }
 export interface VerifyPriceInfo {
@@ -156,6 +183,13 @@ export interface VerifyCardResult {
   effectiveDate?: string;
   scope?: string;
   sources: VerifySource[];
+  /** 生成这张卡时使用的搜索来源范围，追问时沿用。 */
+  sourceScope?: SourceScope;
+  /** 品牌方会议模式下，达人/用户内容的市场口碑小结（不作为核实依据）。 */
+  communityZh?: string;
+  communityKo?: string;
+  /** 限定来源内没有检索到任何结果。 */
+  scopeEmpty?: boolean;
   model: string;
   createdAt: number;
 }
@@ -172,6 +206,7 @@ export interface VerifyRequest {
   preplannedCategory?: VerifyCategory;
   preplannedQueries?: string[];
   meetingBrief?: Pick<MeetingBrief, "topic" | "focusPoints" | "ourEntity" | "ourBoundary">;
+  sourceScope?: SourceScope;
 }
 export interface AutoVerifyGateRequest {
   turnId: string;
@@ -258,6 +293,7 @@ export interface SettingsStatus {
   searchProvider?: SearchProvider; searchApiKey?: boolean; ourRole?: string;
   verifyDepth?: VerifyDepth;
   customGlossary?: CustomGlossary;
+  scopedSources?: ScopedSourceEntry[];
   hermesAvailable?: boolean;
 }
 export type SessionEvent =
@@ -325,6 +361,8 @@ export interface DesktopAPI {
   getMeetingBrief?: () => Promise<MeetingBrief>;
   saveMeetingBrief?: (brief: MeetingBrief) => Promise<MeetingBrief>;
   extractMeetingBrief?: () => Promise<MeetingBrief>;
+  findBrandOfficialSites?: (brandName: string) => Promise<string[]>;
+  saveScopedSources?: (sources: ScopedSourceEntry[]) => Promise<SettingsStatus>;
   gateAutoVerify?: (input: AutoVerifyGateRequest) => Promise<AutoVerifyGateResponse>;
   verifyUtterance?: (input: VerifyRequest) => Promise<VerifyCardResult>;
   followUpVerification?: (input: VerifyFollowUpRequest) => Promise<VerifyFollowUpResponse>;

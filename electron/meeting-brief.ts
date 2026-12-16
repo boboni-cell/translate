@@ -1,6 +1,6 @@
 import path from "node:path";
 import { requestAIText } from "./ai.js";
-import { extractJsonObject } from "./verify.js";
+import { extractJsonObject, normalizeDomainInput } from "./verify.js";
 import type { MeetingBrief, Settings, WorkContext } from "./types.js";
 
 export function defaultMeetingBrief(folder?: string, ourRole = ""): MeetingBrief {
@@ -13,6 +13,9 @@ export function defaultMeetingBrief(folder?: string, ourRole = ""): MeetingBrief
     ourBoundary: ourRole,
     confirmed: false,
     autoVerify: false,
+    sourceMode: "open",
+    brandName: "",
+    brandDomains: [],
     updatedAt: Date.now(),
   };
 }
@@ -42,6 +45,11 @@ export function normalizeMeetingBrief(raw?: Partial<MeetingBrief> | null): Meeti
     ourBoundary: typeof raw.ourBoundary === "string" ? raw.ourBoundary.trim().slice(0, 300) : "",
     confirmed: raw.confirmed === true,
     autoVerify: raw.autoVerify === true,
+    sourceMode: raw.sourceMode === "brand" ? "brand" : "open",
+    brandName: typeof raw.brandName === "string" ? raw.brandName.trim().slice(0, 60) : "",
+    brandDomains: Array.isArray(raw.brandDomains)
+      ? [...new Set(raw.brandDomains.filter((d): d is string => typeof d === "string").map(normalizeDomainInput).filter(Boolean))].slice(0, 5)
+      : [],
     updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now(),
   };
 }
@@ -72,6 +80,9 @@ export function heuristicBriefFromWork(context: WorkContext, existingRole = ""):
     ourBoundary: existingRole,
     confirmed: false,
     autoVerify: true,
+    sourceMode: "open",
+    brandName: "",
+    brandDomains: [],
     updatedAt: Date.now(),
   };
 }
@@ -99,7 +110,8 @@ export async function extractMeetingBriefFromWork(
   "focusPoints": ["关注重点1（18字内）", "关注重点2", "关注重点3", "关注重点4"],
   "extractedTerms": ["术语或品牌1", "原词 → 建议译法"],
   "ourEntity": "从资料推断的我方身份（不确定留空）",
-  "ourBoundary": "从资料推断的我方职责与不承担边界（不确定留空）"
+  "ourBoundary": "从资料推断的我方职责与不承担边界（不确定留空）",
+  "brandName": "本次会议对接的品牌名（中文/韩文名 + 英文名，例如：메디킹덤 MEDIKINGDOM；不确定留空）"
 }
 
 已知用户设定：${settings.ourRole || settings.role || "未提供"}
@@ -118,6 +130,7 @@ ${evidence}
       extractedTerms?: unknown;
       ourEntity?: string;
       ourBoundary?: string;
+      brandName?: string;
     }>(raw);
     if (!parsed) return fallback;
 
@@ -130,6 +143,7 @@ ${evidence}
       ourBoundary: parsed.ourBoundary?.trim() || fallback.ourBoundary,
       confirmed: false,
       autoVerify: true,
+      brandName: typeof parsed.brandName === "string" ? parsed.brandName : "",
       updatedAt: Date.now(),
     });
   } catch {

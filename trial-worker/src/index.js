@@ -263,6 +263,12 @@ async function webSearch(request, env) {
 
   const maxResults = Math.min(8, Math.max(1, Number(body.maxResults) || 5));
   const searchDepth = body.searchDepth === "advanced" ? "advanced" : "basic";
+  // 品牌方会议模式：客户端可传入限定域名（最多 60 个，只接受合法域名），转给 Tavily 的 include_domains。
+  const includeDomains = Array.isArray(body.includeDomains)
+    ? body.includeDomains
+        .filter((d) => typeof d === "string" && /^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$/i.test(d) && d.length <= 253)
+        .slice(0, 60)
+    : [];
   const upstream = await fetch("https://api.tavily.com/search", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -273,6 +279,7 @@ async function webSearch(request, env) {
       search_depth: searchDepth,
       include_answer: false,
       include_raw_content: false,
+      ...(includeDomains.length ? { include_domains: includeDomains } : {}),
     }),
   });
   if (!upstream.ok) {

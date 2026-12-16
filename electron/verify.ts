@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { requestAIText } from "./ai.js";
 import { TRIAL_SERVER_URL, trialInstallationId } from "./trial.js";
+import { DEFAULT_SCOPED_SOURCES } from "./scoped-sources.js";
 import type {
   AutoVerifyGateRequest,
   AutoVerifyGateResponse,
   Settings,
+  ScopedSourceEntry,
+  SourceScope,
   VerifyCardResult,
   VerifyCategory,
   VerifyDepth,
@@ -113,6 +116,83 @@ export function isOfficialSource(rawUrl: string): boolean {
     return true;
   }
   return OFFICIAL_EXACT_OR_SUBDOMAINS.some((host) => domain === host || domain.endsWith(`.${host}`));
+}
+
+export { DEFAULT_SCOPED_SOURCES };
+
+const DOMAIN_PATTERN = /^(?=.{3,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$/;
+
+function matchesDomain(domain: string, host: string): boolean {
+  return domain === host || domain.endsWith(`.${host}`);
+}
+
+/** 把用户输入的网址或域名整理成干净的域名；无效时返回空字符串。 */
+export function normalizeDomainInput(raw: string): string {
+  let text = raw.trim().toLowerCase();
+  if (!text) return "";
+  if (!/^[a-z]+:\/\//.test(text)) text = `https://${text}`;
+  const domain = extractDomain(text);
+  return DOMAIN_PATTERN.test(domain) ? domain : "";
+}
+
+/** 整理用户编辑的来源列表；空列表或无效输入时回到默认列表。 */
+export function normalizeScopedSources(raw?: unknown): ScopedSourceEntry[] {
+  if (!Array.isArray(raw)) return DEFAULT_SCOPED_SOURCES.map((entry) => ({ ...entry }));
+  const seen = new Set<string>();
+  const output: ScopedSourceEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as Partial<ScopedSourceEntry>;
+    const domain = typeof entry.domain === "string" ? normalizeDomainInput(entry.domain) : "";
+    if (!domain || seen.has(domain)) continue;
+    seen.add(domain);
+    const label = typeof entry.label === "string" && entry.label.trim() ? entry.label.trim().slice(0, 24) : domain;
+    output.push({ label, domain, role: entry.role === "official" ? "official" : "community" });
+    if (output.length >= 60) break;
+  }
+  return output;
+}
+
+export function normalizeSourceScope(raw?: Partial<SourceScope> | null): SourceScope | undefined {
+  if (!raw || raw.mode !== "brand") return undefined;
+  const brandDomains = Array.isArray(raw.brandDomains)
+    ? [...new Set(raw.brandDomains.filter((d): d is string => typeof d === "string").map(normalizeDomainInput).filter(Boolean))].slice(0, 5)
+    : [];
+  const brandName = typeof raw.brandName === "string" ? raw.brandName.trim().slice(0, 60) : "";
+  return { mode: "brand", brandDomains, ...(brandName ? { brandName } : {}) };
+}
+
+/** 本场可搜索的全部来源：用户列表 + 本场品牌官网（官网优先）。 */
+export function scopeEntries(scope: SourceScope, sources: ScopedSourceEntry[]): ScopedSourceEntry[] {
+  return [
+    ...scope.brandDomains.map((domain) => ({ label: "品牌官网", domain, role: "official" as const })),
+    ...sources,
+  ];
+}
+
+/** 找出链接对应的来源条目（最长域名优先）；不在范围内返回 undefined。 */
+export function classifyScopedSource(rawUrl: string, entries: ScopedSourceEntry[]): ScopedSourceEntry | undefined {
+  const domain = extractDomain(rawUrl);
+  if (!domain) return undefined;
+  let best: ScopedSourceEntry | undefined;
+  for (const entry of entries) {
+    if (matchesDomain(domain, entry.domain) && (!best || entry.domain.length > best.domain.length)) best = entry;
+  }
+  return best;
+}
+
+/** 只保留范围内的来源，并标上来源名与类别。官方依据类来源同时算作 official。 */
+export function filterSourcesToScope(sources: VerifySource[], entries: ScopedSourceEntry[]): VerifySource[] {
+  return sources.flatMap((source) => {
+    const entry = classifyScopedSource(source.url, entries);
+    if (!entry) return [];
+    return [{
+      ...source,
+      sourceLabel: entry.label,
+      sourceRole: entry.role,
+      official: source.official || entry.role === "official",
+    }];
+  });
 }
 
 export function extractJsonObject<T = Record<string, unknown>>(raw: string): T | undefined {
@@ -261,6 +341,7 @@ async function searchWithTavily(
   limit: number,
   searchDepth: "basic" | "advanced" = "basic",
   signal?: AbortSignal,
+  includeDomains?: string[],
 ): Promise<VerifySource[]> {
   const response = await fetch("https://api.tavily.com/search", {
     method: "POST",
@@ -273,6 +354,7 @@ async function searchWithTavily(
       search_depth: searchDepth,
       include_answer: false,
       include_raw_content: false,
+      ...(includeDomains?.length ? { include_domains: includeDomains } : {}),
     }),
   });
   if (!response.ok) throw new Error(`Tavily 搜索失败（${response.status}）`);
@@ -381,6 +463,7 @@ async function searchWithTrialProxy(
   limit: number,
   searchDepth: "basic" | "advanced",
   signal?: AbortSignal,
+  includeDomains?: string[],
 ): Promise<VerifySource[]> {
   const response = await fetch(`${TRIAL_SERVER_URL}/v1/search`, {
     method: "POST",
@@ -389,7 +472,7 @@ async function searchWithTrialProxy(
       "X-Installation-Id": trialInstallationId(),
     },
     signal,
-    body: JSON.stringify({ query, maxResults: limit, searchDepth }),
+    body: JSON.stringify({ query, maxResults: limit, searchDepth, ...(includeDomains?.length ? { includeDomains } : {}) }),
   });
   if (!response.ok) return [];
   const data = await response.json() as {
@@ -410,10 +493,91 @@ async function searchWithTrialProxy(
   });
 }
 
+/** 去掉被其它条目覆盖的子域名，得到搜索时用的最少域名集合。 */
+export function rootDomains(entries: ScopedSourceEntry[]): string[] {
+  const domains = [...new Set(entries.map((e) => e.domain))];
+  return domains.filter((domain) => !domains.some((other) => other !== domain && matchesDomain(domain, other)));
+}
+
+/** 非 Tavily 引擎用的 site: 组合搜索词（Google / Brave / DuckDuckGo 都支持 OR）。 */
+export function buildScopedSiteQuery(baseQuery: string, entries: ScopedSourceEntry[]): string {
+  const sites = rootDomains(entries).slice(0, 12);
+  return `${baseQuery} (${sites.map((d) => `site:${d}`).join(" OR ")})`;
+}
+
+/** 按来源名轮流取结果，避免某一个平台（例如 Naver 博客）占满所有名额；官方依据优先。 */
+export function balanceSourcesByLabel(sources: VerifySource[], limit: number): VerifySource[] {
+  const ordered = [...sources.filter((s) => s.sourceRole === "official"), ...sources.filter((s) => s.sourceRole !== "official")];
+  const buckets = new Map<string, VerifySource[]>();
+  for (const source of ordered) {
+    const key = source.sourceLabel ?? source.domain;
+    buckets.set(key, [...(buckets.get(key) ?? []), source]);
+  }
+  const lists = [...buckets.values()];
+  const output: VerifySource[] = [];
+  for (let round = 0; output.length < limit && lists.some((list) => list.length > round); round++) {
+    for (const list of lists) {
+      if (list[round] && output.length < limit) output.push(list[round]);
+    }
+  }
+  return output;
+}
+
+async function searchWebScoped(
+  query: string,
+  settings: Pick<Settings, "searchProvider" | "searchApiKey" | "scopedSources">,
+  scope: SourceScope,
+  limit: number,
+  tavilyDepth: "basic" | "advanced",
+  signal: AbortSignal,
+): Promise<VerifySource[]> {
+  // 已有的 site: 提示（例如政策补查的 site:go.kr）在限定模式下不适用，去掉后用平台范围重搜。
+  const base = query.replace(/\bsite:[a-z0-9.-]+\b/gi, " ").replace(/\s+/g, " ").trim();
+  if (!base) return [];
+  const entries = scopeEntries(scope, normalizeScopedSources(settings.scopedSources));
+  if (!entries.length) return [];
+  const includeDomains = rootDomains(entries);
+  const siteQuery = buildScopedSiteQuery(base, entries);
+  const fetchLimit = Math.min(10, Math.max(limit * 2, 8));
+  const finish = (raw: VerifySource[]) => balanceSourcesByLabel(filterSourcesToScope(dedupeSources(raw), entries), limit);
+  const provider = settings.searchProvider ?? "auto";
+  const key = (settings.searchApiKey?.trim() || process.env.TAVILY_API_KEY?.trim() || "");
+
+  if (key) {
+    if (provider === "tavily" || (provider === "auto" && key.startsWith("tvly-"))) {
+      return finish(await searchWithTavily(base, key, fetchLimit, tavilyDepth, signal, includeDomains));
+    }
+    if (provider === "brave") return finish(await searchWithBrave(siteQuery, key, fetchLimit, signal));
+    if (provider === "serper") return finish(await searchWithSerper(siteQuery, key, fetchLimit, signal));
+    if (provider === "auto") {
+      try {
+        const results = finish(await searchWithTavily(base, key, fetchLimit, tavilyDepth, signal, includeDomains));
+        if (results.length) return results;
+      } catch { /* fallback */ }
+    }
+  }
+
+  let results: VerifySource[] = [];
+  try {
+    results = finish(await searchWithTrialProxy(base, fetchLimit, tavilyDepth, signal, includeDomains));
+  } catch {
+    results = [];
+  }
+  if (!results.length) {
+    try {
+      results = finish(await searchWithDuckDuckGo(siteQuery, fetchLimit, signal));
+    } catch {
+      results = [];
+    }
+  }
+  // 限定模式下不回退到 Wikipedia 或全网，查不到就如实返回空，由卡片提供「扩大到全网」。
+  return results;
+}
+
 export async function searchWeb(
   rawQuery: string,
-  settings: Pick<Settings, "searchProvider" | "searchApiKey">,
-  options: { limit?: number; category?: VerifyCategory; depth?: VerifyDepth; signal?: AbortSignal } = {},
+  settings: Pick<Settings, "searchProvider" | "searchApiKey" | "scopedSources">,
+  options: { limit?: number; category?: VerifyCategory; depth?: VerifyDepth; signal?: AbortSignal; scope?: SourceScope } = {},
 ): Promise<VerifySource[]> {
   const query = sanitizeSearchQuery(rawQuery);
   if (!query) return [];
@@ -421,6 +585,8 @@ export async function searchWeb(
   const tavilyDepth = options.depth === "strong" ? "advanced" : "basic";
   const deadline = AbortSignal.timeout(15_000);
   const signal = options.signal ? AbortSignal.any([deadline, options.signal]) : deadline;
+  const scope = normalizeSourceScope(options.scope);
+  if (scope) return searchWebScoped(query, settings, scope, limit, tavilyDepth, signal);
   const provider = settings.searchProvider ?? "auto";
   const key = (settings.searchApiKey?.trim() || process.env.TAVILY_API_KEY?.trim() || "");
 
@@ -476,7 +642,7 @@ export function buildCardTags(
   status: VerifyStatus,
   sources: VerifySource[],
   priceInfo?: VerifyPriceInfo,
-  options: { depth?: VerifyDepth; autoTriggered?: boolean } = {},
+  options: { depth?: VerifyDepth; autoTriggered?: boolean; scoped?: boolean } = {},
 ): string[] {
   const categoryLabel: Record<VerifyCategory, string> = {
     policy: "政策",
@@ -498,6 +664,7 @@ export function buildCardTags(
   else if (options.depth === "medium") tags.push("中档");
   else if (options.depth === "strong") tags.push("强档");
   if (options.autoTriggered) tags.push("自动查证");
+  if (options.scoped) tags.push("限定来源");
   return tags;
 }
 
@@ -661,6 +828,18 @@ ${req.recentContext ? `紧邻上一句（仅用于指代消歧）：${req.recent
   }
 }
 
+function sourceTypeLabel(source: VerifySource, scoped: boolean): string {
+  if (!scoped) return source.official ? "官方" : "一般来源";
+  const role = source.sourceRole === "community" ? "市场口碑" : source.official ? "官方依据" : "一般来源";
+  return source.sourceLabel ? `${role} · ${source.sourceLabel}` : role;
+}
+
+/** 品牌方会议模式：只有市场口碑（达人/用户内容）时不能标为已核实。 */
+export function applyCommunityGuardrail(status: VerifyStatus, sources: VerifySource[]): VerifyStatus {
+  if (status === "verified" && !sources.some((s) => s.official || s.sourceRole === "official")) return "needs_confirm";
+  return status;
+}
+
 type PlanResult = {
   category: VerifyCategory;
   queries: string[];
@@ -749,11 +928,13 @@ export async function verifyUtterance(
   request: VerifyRequest,
   settings: Settings,
   options: {
-    search?: (query: string, category: VerifyCategory, signal?: AbortSignal) => Promise<VerifySource[]>;
+    /** scope 为 undefined 时表示不限定来源（全网）。 */
+    search?: (query: string, category: VerifyCategory, signal?: AbortSignal, scope?: SourceScope) => Promise<VerifySource[]>;
     signal?: AbortSignal;
   } = {},
 ): Promise<VerifyCardResult> {
   const signal = options.signal;
+  const scope = normalizeSourceScope(request.sourceScope);
   const depth: VerifyDepth = request.depth ?? settings.verifyDepth ?? "medium";
   const briefStance = [
     request.meetingBrief?.ourEntity && `我方身份：${request.meetingBrief.ourEntity}`,
@@ -764,8 +945,8 @@ export async function verifyUtterance(
 
   const plan = await planVerification(request, depth, settings, signal);
   const perQueryLimit = depth === "weak" ? 3 : depth === "strong" ? 6 : 5;
-  const runSearch = options.search ?? ((query: string, category: VerifyCategory, sig?: AbortSignal) =>
-    searchWeb(query, settings, { limit: perQueryLimit, category, depth, signal: sig }));
+  const runSearch = options.search ?? ((query: string, category: VerifyCategory, sig?: AbortSignal, searchScope?: SourceScope) =>
+    searchWeb(query, settings, { limit: perQueryLimit, category, depth, signal: sig, scope: searchScope }));
 
   const queriesToRun = depth === "weak" ? plan.queries.slice(0, 1) : [...plan.queries];
   if (depth === "strong" && plan.exceptionQuery && !queriesToRun.includes(plan.exceptionQuery)) {
@@ -778,7 +959,7 @@ export async function verifyUtterance(
     const cleanQ = sanitizeSearchQuery(query);
     if (!cleanQ) continue;
     usedQueries.push(cleanQ);
-    const found = await runSearch(cleanQ, plan.category, signal).catch(() => []);
+    const found = await runSearch(cleanQ, plan.category, signal, scope).catch(() => []);
     collected.push(...found);
     // Weak tier fast-exit: as soon as 1 authoritative source is found, stop searching immediately.
     if (depth === "weak" && (plan.category === "policy" ? collected.some((s) => s.official) : collected.length > 0)) {
@@ -786,8 +967,10 @@ export async function verifyUtterance(
     }
   }
   collected = dedupeSources(collected);
+  const scopeEmpty = !!scope && collected.length === 0;
 
   // If policy query returned no official source yet, run one targeted official-domain query.
+  // 品牌方会议模式下，政策类问题也放行政府网站：这一轮补查不限定来源，只收政府/监管/平台官方页面。
   if (plan.category === "policy" && !collected.some((s) => s.official) && usedQueries[0]) {
     const siteHint = sanitizeSearchQuery(
       plan.jurisdiction === "kr"
@@ -798,7 +981,7 @@ export async function verifyUtterance(
     );
     usedQueries.push(siteHint);
     const officialPass = await runSearch(siteHint, "policy", signal).catch(() => []);
-    collected = dedupeSources([...collected, ...officialPass]);
+    collected = dedupeSources([...collected, ...(scope ? officialPass.filter((s) => isOfficialSource(s.url)) : officialPass)]);
   }
 
   const maxCandidateCount = depth === "weak" ? 2 : depth === "strong" ? 7 : 5;
@@ -807,7 +990,7 @@ export async function verifyUtterance(
     : collected.slice(0, maxCandidateCount);
 
   const sourceBlock = candidateSources.length
-    ? candidateSources.map((s, idx) => `[${idx}] (${s.official ? "官方" : "一般来源"} · ${s.domain}) ${s.title}\nURL: ${s.url}\n摘录: ${s.snippet || "无摘录"}`).join("\n\n")
+    ? candidateSources.map((s, idx) => `[${idx}] (${sourceTypeLabel(s, !!scope)} · ${s.domain}) ${s.title}\nURL: ${s.url}\n摘录: ${s.snippet || "无摘录"}`).join("\n\n")
     : "（未检索到符合要求的可验证外部来源）";
 
   const depthInstruction = depth === "weak"
@@ -830,7 +1013,8 @@ export async function verifyUtterance(
 3. 价格类（category="price"）：必须给出 priceInfo（amount 金额、currency 币种、region 地区、spec 规格、date 日期、taxCondition 税费条件、verbalMention 会中口头提及）。严禁把会上口头估价当成已核实事实；缺少任何条件或无外部报价来源时，status 必须为 "needs_confirm" 或 "unverified"。
 4. 知识/科普类（category="knowledge"）：可使用可靠公开来源；若无检索结果则标 "unverified" 并说明需要进一步确认。
 5. 结合「我方角色与职责边界」给出简明、可落地的「对我方的影响（impactZh / impactKo）」和「建议说法或动作（adviceZh / adviceKo）」。中韩内容事实必须一致，每项 1-3 句。
-6. 只返回如下 JSON 格式：
+${scope ? `6. 本场是品牌方会议，来源已限定为小红书、Naver、天猫/淘宝、品牌官网等平台。标为「市场口碑」的来源（达人笔记、博客、短视频）只能写进 communityZh / communityKo，作为市场声音参考，绝不能单独支撑 status="verified"；只有「官方依据」来源能作为核实依据。没有官方依据时 status 最多为 "needs_confirm"。
+7. 只返回如下 JSON 格式：` : "6. 只返回如下 JSON 格式："}
 {
   "status": "verified|unverified|needs_confirm|conflict",
   "conclusionZh": "中文结论",
@@ -842,7 +1026,9 @@ export async function verifyUtterance(
   "exceptionsZh": "${depth === "strong" ? "例外条款或限制条件（中文，无明确例外写“来源未提及特殊例外”）" : ""}",
   "exceptionsKo": "${depth === "strong" ? "예외 조항 또는 제한 조건 (한국어)" : ""}",
   "effectiveDate": "生效或更新日期（仅来源明确写明时填写，否则空字符串）",
-  "scope": "适用范围或地区（仅来源明确写明时填写，否则空字符串）",
+  "scope": "适用范围或地区（仅来源明确写明时填写，否则空字符串）",${scope ? `
+  "communityZh": "市场口碑小结（中文，只概括达人/用户怎么说，没有口碑来源就写空字符串）",
+  "communityKo": "시장 반응 요약 (한국어)",` : ""}
   "priceInfo": {
     "amount": "", "currency": "", "region": "", "spec": "", "date": "", "taxCondition": "", "verbalMention": ""
   },
@@ -871,6 +1057,8 @@ ${sourceBlock}`;
     exceptionsKo?: string;
     effectiveDate?: string;
     scope?: string;
+    communityZh?: string;
+    communityKo?: string;
     priceInfo?: VerifyPriceInfo;
     usedSourceIndexes?: unknown;
   }>(raw) ?? {};
@@ -899,11 +1087,16 @@ ${sourceBlock}`;
     sources: chosenSources,
     priceInfo: normalizedPrice,
   });
+  if (scope) guarded.status = applyCommunityGuardrail(guarded.status, guarded.sources);
 
-  const fallbackUnverifiedZh = plan.category === "policy"
+  const fallbackUnverifiedZh = scopeEmpty
+    ? "限定来源（小红书、Naver、天猫/淘宝、品牌官网等）内未查到相关内容，可点「扩大到全网」再查。"
+    : plan.category === "policy"
     ? "暂未检索到政府、监管机构或平台官方依据，标记为「未核实」（不代表不允许），建议会后向官方渠道核实。"
     : "暂未检索到足够的外部可靠来源，标记为「未核实」，建议进一步核对。";
-  const fallbackUnverifiedKo = plan.category === "policy"
+  const fallbackUnverifiedKo = scopeEmpty
+    ? "지정된 출처(샤오홍슈, 네이버, 티몰/타오바오, 브랜드 공식 사이트 등)에서 관련 내용을 찾지 못했습니다. '전체 웹으로 확대'로 다시 검색할 수 있습니다."
+    : plan.category === "policy"
     ? "정부·규제기관 또는 플랫폼 공식 근거를 찾지 못해 '미확인'으로 표시합니다(불가 판정이 아닙니다). 공식 채널을 통해 추가 확인이 필요합니다."
     : "충분한 외부 신뢰 출처를 찾지 못해 '미확인'으로 표시합니다. 추가 확인이 필요합니다.";
 
@@ -924,6 +1117,7 @@ ${sourceBlock}`;
     tags: buildCardTags(plan.category, guarded.status, guarded.sources, guarded.priceInfo, {
       depth,
       autoTriggered: request.autoTriggered,
+      scoped: !!scope,
     }),
     searchQueries: usedQueries,
     conclusionZh,
@@ -938,6 +1132,12 @@ ${sourceBlock}`;
     effectiveDate: parsed.effectiveDate?.trim() || undefined,
     scope: parsed.scope?.trim() || undefined,
     sources: guarded.sources,
+    ...(scope ? {
+      sourceScope: scope,
+      communityZh: parsed.communityZh?.trim() || undefined,
+      communityKo: parsed.communityKo?.trim() || undefined,
+      scopeEmpty,
+    } : {}),
     model: settings.aiModel,
     createdAt: Date.now(),
   };
@@ -947,19 +1147,20 @@ export async function followUpVerification(
   request: VerifyFollowUpRequest,
   settings: Settings,
   options: {
-    search?: (query: string, category: VerifyCategory, signal?: AbortSignal) => Promise<VerifySource[]>;
+    search?: (query: string, category: VerifyCategory, signal?: AbortSignal, scope?: SourceScope) => Promise<VerifySource[]>;
     signal?: AbortSignal;
   } = {},
 ): Promise<VerifyFollowUpResponse> {
   const signal = options.signal;
   const { card, question, forceSearch } = request;
   const ourRole = (request.ourRole ?? settings.ourRole ?? settings.role ?? "").trim();
-  const runSearch = options.search ?? ((query: string, category: VerifyCategory, sig?: AbortSignal) =>
-    searchWeb(query, settings, { limit: 4, category, depth: card.depth, signal: sig }));
+  const scope = normalizeSourceScope(card.sourceScope);
+  const runSearch = options.search ?? ((query: string, category: VerifyCategory, sig?: AbortSignal, searchScope?: SourceScope) =>
+    searchWeb(query, settings, { limit: 4, category, depth: card.depth, signal: sig, scope: searchScope }));
 
   const formatSources = (sources: VerifySource[]) =>
     sources.length
-      ? sources.map((s, idx) => `[${idx}] (${s.official ? "官方" : "一般来源"}) ${s.title}\nURL: ${s.url}\n摘录: ${s.snippet || "无摘录"}`).join("\n\n")
+      ? sources.map((s, idx) => `[${idx}] (${sourceTypeLabel(s, !!scope)}) ${s.title}\nURL: ${s.url}\n摘录: ${s.snippet || "无摘录"}`).join("\n\n")
       : "（当前无已保存的外部来源）";
 
   const historyText = (request.history ?? []).slice(-4)
@@ -1028,7 +1229,7 @@ ${formatSources(card.sources)}
   searchedAgain = true;
   let found: VerifySource[] = [];
   for (const query of searchQueries) {
-    found.push(...await runSearch(query, card.category, signal).catch(() => []));
+    found.push(...await runSearch(query, card.category, signal, scope).catch(() => []));
   }
   found = dedupeSources(found);
   if (card.category === "policy") {
@@ -1043,7 +1244,7 @@ ${formatSources(card.sources)}
 1. 只依据提供的来源，绝不编造链接或条款。
 2. 政策类若依然没有官方依据，明确说明「未核实」，不写成「不允许」。
 3. 价格类若缺少币种/地区/规格/日期/税费条件，明确指出缺少什么条件。
-4. 结合我方角色与边界给出清晰建议。
+4. 结合我方角色与边界给出清晰建议。${scope ? "\n5. 标为「市场口碑」的来源只能作为达人/用户的说法引用，要写明是口碑，不能当作已核实事实。" : ""}
 只返回 JSON：
 {"answerZh":"中文答复","answerKo":"한국어 답변"}
 
