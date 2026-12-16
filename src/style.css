@@ -4289,7 +4289,8 @@ svg {
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 700;
-  padding-left: 14px;
+  padding-left: 10px;
+  padding-right: 22px;
   box-shadow: 2px 2px 0 #1e1c1a;
 }
 
@@ -6635,28 +6636,34 @@ svg {
 }
 
 .language-direction {
-  flex-shrink: 1;
-  max-width: 146px;
+  flex-shrink: 0;
+  min-width: 112px;
+  max-width: 140px;
 }
 
 .language-direction select {
   width: 100%;
-  max-width: 146px;
-  padding: 0 22px 0 9px;
+  min-width: 112px;
+  max-width: 140px;
+  padding: 0 20px 0 9px;
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
+  box-sizing: border-box;
 }
 
 .status-pill {
   padding: 0 8px;
   gap: 5px;
   flex-shrink: 0;
+  white-space: nowrap;
+  box-sizing: border-box;
 }
 
 .timer {
   padding: 0 2px;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .nav-chip {
@@ -6665,15 +6672,21 @@ svg {
   font-size: 12px;
 }
 
-@media (max-width: 1120px) {
-  .topbar .status-pill {
-    display: none;
+@media (max-width: 1260px) {
+  .topbar-nav {
+    gap: 2px;
   }
   .nav-chip {
-    padding: 0 6px;
+    padding: 0 5px;
     font-size: 11.5px;
   }
   .nav-chip .chip-meta {
+    display: none;
+  }
+}
+
+@media (max-width: 1160px) {
+  .topbar .status-pill {
     display: none;
   }
 }
