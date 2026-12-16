@@ -1148,3 +1148,195 @@ test("Magpie local gateway keyless connect and Stage 3 per-meeting export with s
   await expect(page.locator(".verify-card")).toHaveCount(0);
   await expect(page.getByText("准备好，开始一段对话")).toBeVisible();
 });
+
+test("brand-meeting source scope, official site discovery, and widen-to-web work end-to-end", async ({ page }) => {
+  await page.addInitScript(() => {
+    let listener: (event: unknown) => void;
+    let savedSettings: Record<string, any> = {
+      soniox: true,
+      secureStorage: true,
+      role: "品牌方会议参谋",
+      terms: "",
+      aiProvider: "compatible",
+      aiBaseUrl: "https://inference-api.nousresearch.com/v1",
+      aiModel: "upstage/solar-mini-4-5:free",
+      aiApiKey: true,
+      searchProvider: "tavily",
+      searchApiKey: true,
+      ourRole: "中方品牌方",
+      verifyDepth: "medium",
+      scopedSources: [
+        { label: "小红书", domain: "xiaohongshu.com", role: "community" },
+        { label: "蒲公英", domain: "pgy.xiaohongshu.com", role: "official" },
+        { label: "Naver", domain: "naver.com", role: "community" },
+      ],
+    };
+    let currentBrief: Record<string, any> = {
+      folder: "",
+      topic: "韩国代理商年度对齐会",
+      focusPoints: ["控价与窜货治理"],
+      extractedTerms: [],
+      ourEntity: "中方品牌方",
+      ourBoundary: "负责品牌与物料，不参与二级分销",
+      confirmed: true,
+      autoVerify: false,
+      sourceMode: "open",
+      brandName: "",
+      brandDomains: [],
+      updatedAt: Date.now(),
+    };
+    const verifyInputs: any[] = [];
+
+    Object.assign(window, {
+      testEmit: (event: unknown) => listener(event),
+      getVerifyInputs: () => verifyInputs,
+      desktop: {
+        settings: async () => savedSettings,
+        saveSettings: async (next: Record<string, any>) => {
+          savedSettings = { ...savedSettings, ...next };
+          return savedSettings;
+        },
+        saveScopedSources: async (sources: any[]) => {
+          savedSettings.scopedSources = sources;
+          return sources;
+        },
+        onEvent: (fn: typeof listener) => {
+          listener = fn;
+          return () => {};
+        },
+        getMeetingBrief: async () => currentBrief,
+        saveMeetingBrief: async (b: Record<string, any>) => {
+          currentBrief = b;
+          return currentBrief;
+        },
+        findBrandOfficialSites: async (brandName: string) => {
+          if (brandName.includes("MEDIKINGDOM") || brandName.includes("메디킹덤")) {
+            return ["medikingdom.co.kr"];
+          }
+          return ["brand-sample.com"];
+        },
+        verifyUtterance: async (input: any) => {
+          verifyInputs.push(input);
+          if (input.sourceScope) {
+            // Limited scope verification result
+            return {
+              id: "card-scoped-1",
+              turnId: input.turnId,
+              timestamp: input.timestamp,
+              category: "knowledge",
+              status: "needs_confirm",
+              tags: ["限定来源", "待确认"],
+              conclusionZh: "限定渠道内暂未检索到该型号官方授权记录。",
+              conclusionKo: "지정 채널 내 해당 모델 공식 승인 기록이 확인되지 않았습니다.",
+              impactZh: "对方可能在水货渠道进货，需核对进货凭证。",
+              impactKo: "비공식 유통 가능성이 있으므로 공급 증빙 확인이 필요합니다.",
+              adviceZh: "根据你的资料，我建议你这样说：请出示该批次采购的发票或授权函。",
+              adviceKo: "자료를 바탕으로 이렇게 말씀하시면 됩니다: 해당 제품의 구매 영수증 또는 승인 문서를 확인해 주십시오.",
+              sources: [],
+              searchQueries: ["MEDIKINGDOM 授权渠道"],
+              usedSourceIndexes: [],
+              scopeEmpty: true,
+              sourceScope: input.sourceScope,
+            };
+          }
+          // Open web verification result
+          return {
+            id: "card-widen-1",
+            turnId: input.turnId,
+            timestamp: input.timestamp,
+            category: "knowledge",
+            status: "verified",
+            tags: ["全网已核实"],
+            conclusionZh: "全网公开信息显示该型号已于今年初完成官方备案。",
+            conclusionKo: "웹 전반의 공개 정보에 따르면 해당 모델은 올해 초 공식 등록을 마쳤습니다.",
+            impactZh: "产品确实存在合规备案，可进入正式谈判。",
+            impactKo: "제품 규정 등록이 확인되어 정식 협의가 가능합니다.",
+            adviceZh: "我建议你这样说：我们确认过公开备案信息，可以按正品流程推进。",
+            adviceKo: "이렇게 말씀하시면 됩니다: 등록 내역을 확인했습니다. 정상 절차로 진행하겠습니다.",
+            sources: [
+              {
+                title: "国家药监局备案公示",
+                url: "https://www.nmpa.gov.cn/record/123",
+                domain: "nmpa.gov.cn",
+                snippet: "备案号已公示",
+                official: true,
+                fetchedAt: Date.now(),
+              },
+            ],
+            searchQueries: ["MEDIKINGDOM 备案"],
+            usedSourceIndexes: [0],
+            scopeEmpty: false,
+          };
+        },
+      },
+    });
+  });
+
+  await page.goto("/");
+
+  // 1. Open Meeting Brief Modal
+  await page.getByRole("button", { name: /会前简报/ }).click();
+  const briefDialog = page.getByRole("dialog", { name: /项目文件夹与自动查证简报/ });
+  await expect(briefDialog).toBeVisible();
+
+  // 2. Enable "4. 品牌方会议：查证只搜指定来源"
+  const scopeCheckbox = briefDialog.getByRole("checkbox", { name: /品牌方会议：查证只搜指定来源/ });
+  await scopeCheckbox.check();
+
+  // 3. Fill brand name and auto-find official site
+  const brandInput = briefDialog.getByLabel("品牌名（中/韩文名 + 英文名更准）");
+  await brandInput.fill("메디킹덤 MEDIKINGDOM");
+  await briefDialog.getByRole("button", { name: "自动找官网" }).click();
+
+  const domainInput = briefDialog.getByLabel("品牌官网（可填多个，用逗号分开）");
+  await expect(domainInput).toHaveValue("medikingdom.co.kr");
+
+  // 4. Save the brief
+  await briefDialog.getByRole("button", { name: "确认简报并应用" }).click();
+  await expect(briefDialog).toHaveCount(0);
+
+  // 5. Emit speech turn and verify
+  await page.evaluate(() => {
+    (window as any).testEmit({
+      type: "turn",
+      id: "brand-turn-1",
+      original: "이 제품 본사 공급 정품 맞나요?",
+      translation: "这批产品确实是总公司供货的正品吗？",
+      timestamp: Date.now(),
+      final: true,
+      sourceLanguage: "ko",
+      targetLanguage: "zh",
+    });
+  });
+
+  await page.locator('[data-turn-id="brand-turn-1"]').getByRole("button", { name: "查这句" }).click();
+
+  // 6. Verify scoped card rendering
+  const scopedCard = page.locator(".verify-card");
+  await expect(scopedCard).toContainText("限定来源");
+  await expect(scopedCard).toContainText("限定来源（小红书、Naver、天猫淘宝、品牌官网等）内未查到相关内容。");
+  await expect(scopedCard.getByRole("button", { name: "扩大到全网再查" })).toBeVisible();
+
+  // Verify that the first verifyUtterance call included the brand sourceScope
+  const verifyInputs = await page.evaluate(() => (window as any).getVerifyInputs());
+  expect(verifyInputs).toHaveLength(1);
+  expect(verifyInputs[0].sourceScope).toEqual({
+    mode: "brand",
+    brandName: "메디킹덤 MEDIKINGDOM",
+    brandDomains: ["medikingdom.co.kr"],
+  });
+
+  // 7. Click "扩大到全网再查"
+  await scopedCard.getByRole("button", { name: "扩大到全网再查" }).click();
+
+  // Card updates to open-web verified results
+  const cards = page.locator(".verify-card");
+  await expect(cards).toHaveCount(2);
+  await expect(cards.last()).toContainText("全网已核实");
+  await expect(cards.last()).toContainText("全网公开信息显示该型号已于今年初完成官方备案。");
+
+  // Verify that the second verifyUtterance call had NO sourceScope (widened to full web)
+  const updatedInputs = await page.evaluate(() => (window as any).getVerifyInputs());
+  expect(updatedInputs).toHaveLength(2);
+  expect(updatedInputs[1].sourceScope).toBeUndefined();
+});
