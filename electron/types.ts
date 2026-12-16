@@ -1,7 +1,7 @@
 export type AIProvider = "trial" | "ollama" | "compatible" | "anthropic";
 export type SearchProvider = "auto" | "tavily" | "brave" | "serper";
 export type VerifyDepth = "weak" | "medium" | "strong";
-export type TranslationMode = "bilingual" | "zh" | "ko" | "en" | "ja";
+export type TranslationMode = "bilingual" | "transcribe" | "zh" | "ko" | "en" | "ja";
 export type SessionMode = "live" | "record-only";
 
 export interface AsrFixEntry {
@@ -266,6 +266,54 @@ export interface PureRecordingMinutesPlan {
   provider: AIProvider;
   notice: string;
 }
+export interface SavedSessionSummary {
+  id: string;
+  kind: "meeting-folder" | "pure-recording" | "live-archive";
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  utteranceCount: number;
+  cardCount: number;
+  hasSummary: boolean;
+  hasAudio: boolean;
+  durationSec?: number;
+  folderPath?: string;
+}
+export interface LoadedSessionData {
+  id: string;
+  kind: "meeting-folder" | "pure-recording" | "live-archive";
+  title: string;
+  startedAt: number;
+  folderPath?: string;
+  utterances: {
+    id: string;
+    original: string;
+    translation?: string;
+    timestamp: number;
+    sourceLanguage?: string;
+    targetLanguage?: string;
+    speaker?: string;
+    speakerName?: string;
+    asrFixed?: string[];
+  }[];
+  cards: {
+    card: VerifyCardResult;
+    followUps: VerifyFollowUpEntry[];
+  }[];
+  summary?: MeetingSummary;
+}
+export interface PersistedWorkspaceState {
+  version: 1;
+  sessionKey: string;
+  sessionMode: SessionMode;
+  sourceLanguage?: TranslationMode;
+  startedAt?: number;
+  exportedFolderPath?: string;
+  utterances: LoadedSessionData["utterances"];
+  cards: LoadedSessionData["cards"];
+  summary?: MeetingSummary;
+  savedAt: number;
+}
 export interface WorkSection { title: string; content: string; }
 export interface WorkContext { folder: string; source: string; modifiedAt: number; sections: WorkSection[]; recentSources: string[]; visuals?: { source: string; mimeType: "image/jpeg"; data: string }[]; }
 export interface LocalModelStatus { available: boolean; model: string; message: string; }
@@ -372,7 +420,12 @@ export interface DesktopAPI {
   pureRecordingList?: () => Promise<PureRecordingEntry[]>;
   pureRecordingAudio?: (id: string) => Promise<ArrayBuffer>;
   pureRecordingMinutesPlan?: (id: string) => Promise<PureRecordingMinutesPlan>;
+  pureRecordingTranscribe?: (id: string) => Promise<PureRecordingEntry>;
   pureRecordingGenerateMinutes?: (id: string, allowCloudUpload: boolean) => Promise<PureRecordingEntry>;
+  listSavedSessions?: () => Promise<SavedSessionSummary[]>;
+  loadSavedSession?: (id: string) => Promise<LoadedSessionData>;
+  getLastWorkspaceState?: () => Promise<PersistedWorkspaceState | null>;
+  saveLastWorkspaceState?: (state: PersistedWorkspaceState) => Promise<void>;
   audio: (frame: ArrayBuffer) => void;
   pause: () => Promise<void>;
   clear: () => Promise<void>;

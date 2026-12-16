@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  BrainCircuit,
   FileText,
   FolderOpen,
   Mic,
@@ -36,6 +37,7 @@ export function PureRecordingStudio({
   progressById,
   onEntriesChange,
   onViewSummary,
+  onOpenInWorkspace,
 }: {
   api?: DesktopAPI;
   recording: boolean;
@@ -45,10 +47,12 @@ export function PureRecordingStudio({
   progressById: Record<string, { stage: string; message: string }>;
   onEntriesChange: (next: PureRecordingEntry[]) => void;
   onViewSummary: (summary: MeetingSummary, title: string, transcript?: string) => void;
+  onOpenInWorkspace?: (entry: PureRecordingEntry) => void;
 }) {
   const [audioUrls, setAudioUrls] = useState<Record<string, string>>({});
   const [loadingAudio, setLoadingAudio] = useState<string>("");
   const [generatingId, setGeneratingId] = useState<string>("");
+  const [transcribingId, setTranscribingId] = useState<string>("");
   const [pendingConfirm, setPendingConfirm] = useState<{
     entry: PureRecordingEntry;
     plan: PureRecordingMinutesPlan;
@@ -114,6 +118,26 @@ export function PureRecordingStudio({
     }
   }
 
+  async function runOpenForVerify(entry: PureRecordingEntry) {
+    if (!onOpenInWorkspace) return;
+    if (entry.transcript?.trim()) {
+      onOpenInWorkspace(entry);
+      return;
+    }
+    if (!api?.pureRecordingTranscribe || generatingId || transcribingId) return;
+    setTranscribingId(entry.id);
+    setError("");
+    try {
+      const updated = await api.pureRecordingTranscribe(entry.id);
+      onEntriesChange(entries.map((item) => (item.id === updated.id ? updated : item)));
+      onOpenInWorkspace(updated);
+    } catch (err) {
+      setError(microphoneError(err));
+    } finally {
+      setTranscribingId("");
+    }
+  }
+
   return (
     <div className="pure-studio">
       <div className={`pure-hero${recording ? " is-recording" : ""}`}>
@@ -129,8 +153,8 @@ export function PureRecordingStudio({
           </div>
           <p>
             {recording
-              ? "音频正实时分片写入本机磁盘，不连转写服务、不翻译、不联网搜索。点击下方「结束录音」即可保存并生成会议纪要。"
-              : "只将麦克风音频保存在本机独立文件夹，不转写、不翻译、不搜索。会后可主动点击「生成会议纪要」，若需调用云端模型会先向你确认。"}
+              ? "音频正实时分片写入本机磁盘，不连转写服务。结束后可一键生成会议纪要，或载入主界面进行联网取证与 AI 建议。如需会中实时转写+取证+AI建议，请用顶部「实时听译 → 仅转写（同语会议）」。"
+              : "录音仅存本机文件夹，会后可离线转写并载入主界面做联网取证、AI 回答建议和会议纪要。如果希望开会同时实时转写+取证+AI建议（不翻译），请切换顶部「实时听译」并选择「仅转写（同语会议）」。"}
           </p>
           {recording && (
             <div className="pure-live-meter" aria-label="实时音量">
@@ -187,7 +211,7 @@ export function PureRecordingStudio({
           <div className="pure-list">
             {entries.map((entry) => {
               const progress = progressById[entry.id];
-              const isWorking = generatingId === entry.id;
+              const isWorking = generatingId === entry.id || transcribingId === entry.id;
               const dateLabel = new Date(entry.createdAt).toLocaleString("zh-CN", { hour12: false });
               return (
                 <article key={entry.id} className="pure-record-card">
@@ -229,18 +253,35 @@ export function PureRecordingStudio({
                     <button
                       type="button"
                       className="ai-assist-button"
-                      disabled={!api?.pureRecordingGenerateMinutes || !!generatingId || recording}
+                      disabled={!api?.pureRecordingGenerateMinutes || !!generatingId || !!transcribingId || recording}
                       onClick={() => void requestGenerateMinutes(entry)}
                     >
                       <Sparkles size={13} />
                       <span>
-                        {isWorking
+                        {generatingId === entry.id
                           ? "生成中…"
                           : entry.summary
                             ? "重新生成纪要"
                             : "生成会议纪要"}
                       </span>
                     </button>
+                    {onOpenInWorkspace && (
+                      <button
+                        type="button"
+                        className="tool-btn"
+                        disabled={!!generatingId || !!transcribingId || recording}
+                        onClick={() => void runOpenForVerify(entry)}
+                      >
+                        <BrainCircuit size={13} />
+                        <span>
+                          {transcribingId === entry.id
+                            ? "转写中…"
+                            : entry.transcript
+                              ? "载入主界面（取证 & AI建议）"
+                              : "转写并取证 / AI建议"}
+                        </span>
+                      </button>
+                    )}
                     {entry.summary && (
                       <button
                         type="button"

@@ -40,7 +40,14 @@ import {
   readPureRecordingAudio,
   startPureRecording,
   stopPureRecording,
+  transcribePureRecording,
 } from "./pure-recording.js";
+import {
+  listSavedSessions,
+  loadSavedSession,
+  readLastWorkspaceState,
+  writeLastWorkspaceState,
+} from "./session-history.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let window: BrowserWindow;
@@ -473,7 +480,7 @@ function fail(message: string) {
   emit({ type: "status", state: "error", message });
 }
 async function start(sampleRate: number, consent: boolean, mode: TranslationMode = "bilingual", recording = false) {
-  if (!["bilingual", "zh", "ko", "en", "ja"].includes(mode)) throw new Error("不支持的翻译目标语言。");
+  if (!["bilingual", "transcribe", "zh", "ko", "en", "ja"].includes(mode)) throw new Error("不支持的翻译目标语言。");
   if (consent !== true) throw new Error("请先确认对方同意收音及云端处理。");
   if (!Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 192000)
     throw new Error("不支持的音频采样率。");
@@ -586,7 +593,11 @@ async function start(sampleRate: number, consent: boolean, mode: TranslationMode
         const fixedOriginal = asrResult.text;
         emit({ ...turn, original: fixedOriginal, type: "turn", id: turnId, timestamp: time,
           ...(asrResult.fixed.length ? { asrFixed: asrResult.fixed } : {}),
-          targetLanguage: mode === "bilingual" ? (turn.sourceLanguage === "zh" ? "ko" : turn.sourceLanguage === "ko" ? "zh" : undefined) : mode,
+          targetLanguage: mode === "transcribe"
+            ? undefined
+            : mode === "bilingual"
+              ? (turn.sourceLanguage === "zh" ? "ko" : turn.sourceLanguage === "ko" ? "zh" : undefined)
+              : mode,
         });
         if (turn.final && fixedOriginal) review?.caption({ ...turn, original: fixedOriginal });
         if (turn.justFinalized && turn.speaker && fixedOriginal) {
@@ -904,6 +915,15 @@ void app.whenReady().then(async () => {
     if (typeof id !== "string" || !id) throw new Error("录音 ID 无效。");
     return planPureRecordingMinutes(settings);
   });
+  handle("pure-recording:transcribe", async (id: unknown) => {
+    if (typeof id !== "string" || !id) throw new Error("录音 ID 无效。");
+    return transcribePureRecording(
+      recordsPath(),
+      id,
+      path.join(app.getPath("userData"), "work-speech-model"),
+      (stage, message) => emit({ type: "pure-minutes-progress", recordingId: id, stage, message }),
+    );
+  });
   handle("pure-recording:generate-minutes", async (id: unknown, allowCloudUpload: unknown) => {
     if (typeof id !== "string" || !id) throw new Error("录音 ID 无效。");
     ensureAIConfigured();
@@ -915,6 +935,17 @@ void app.whenReady().then(async () => {
       allowCloudUpload === true,
       (stage, message) => emit({ type: "pure-minutes-progress", recordingId: id, stage, message }),
     );
+  });
+  const lastWorkspacePath = () => path.join(app.getPath("userData"), "last-workspace.json");
+  handle("sessions:list", () => listSavedSessions(recordsPath()));
+  handle("sessions:load", (sessionId: unknown) => {
+    if (typeof sessionId !== "string" || !sessionId) throw new Error("历史记录 ID 无效。");
+    return loadSavedSession(recordsPath(), sessionId);
+  });
+  handle("workspace:get-last", () => readLastWorkspaceState(lastWorkspacePath()));
+  handle("workspace:save-last", async (state: unknown) => {
+    if (!state || typeof state !== "object") return;
+    await writeLastWorkspaceState(lastWorkspacePath(), state as any);
   });
   handle("recording:archive", async (data: unknown, sessionId: unknown) => {
     if (!(data instanceof ArrayBuffer) || !data.byteLength || data.byteLength > 256 * 1024 * 1024)
@@ -1041,8 +1072,15 @@ void app.whenReady().then(async () => {
     const related = [typeof translation === "string" ? translation.slice(-600) : "", typeof history === "string" ? history.slice(-800) : ""].join("\n");
     ensureAIConfigured();
     const context = workSource?.status.state === "error" ? undefined : workSource?.index.search(latest, false, related);
+    const briefParts = [
+      meetingBrief.topic ? `会议主题：${meetingBrief.topic}` : "",
+      meetingBrief.focusPoints.length ? `关注重点：${meetingBrief.focusPoints.join("、")}` : "",
+      meetingBrief.ourEntity ? `我方身份：${meetingBrief.ourEntity}` : "",
+      meetingBrief.ourBoundary ? `我方职责边界：${meetingBrief.ourBoundary}` : "",
+      !meetingBrief.ourEntity && settings.ourRole ? `我方立场：${settings.ourRole}` : "",
+    ].filter(Boolean).join("\n");
     return runAnswer(requestId, (update, signal) => analyzeConversation(transcript.trim(), settings, context, latest, update, signal,
-      typeof history === "string" ? history.slice(-5000) : ""));
+      typeof history === "string" ? history.slice(-5000) : "", briefParts));
   });
   handle("ai:warm-answer", warmLocalAnswer);
   handle("ai:cancel-answer", (request: unknown) => {

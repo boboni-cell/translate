@@ -62,11 +62,11 @@ export async function readMagpieBridgeConnection(homeDir = os.homedir()): Promis
 
 export function findMagpieCliBinary(homeDir = os.homedir()): string | undefined {
   const candidates = [
-    "/Applications/magpie.app/Contents/MacOS/magpie",
-    path.join(homeDir, "Applications", "magpie.app", "Contents", "MacOS", "magpie"),
     path.join(homeDir, ".local", "bin", "magpie"),
     "/opt/homebrew/bin/magpie",
     "/usr/local/bin/magpie",
+    "/Applications/magpie.app/Contents/MacOS/magpie",
+    path.join(homeDir, "Applications", "magpie.app", "Contents", "MacOS", "magpie"),
   ];
   return candidates.find((candidate) => existsSync(candidate));
 }

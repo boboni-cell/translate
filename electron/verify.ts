@@ -764,26 +764,24 @@ export async function gateAutoVerification(
   if (!local.pass) {
     return { shouldVerify: false, reason: local.reason };
   }
-  if (!req.brief.topic.trim() && !req.brief.focusPoints.length) {
-    return { shouldVerify: false, reason: "未设置会议主题与重点" };
-  }
 
-  const prompt = `你是会议自动查证的轻量闸门（Gatekeeper）。判断最新这句发言是否需要联网查证外部政策、市场价格或客观专业事实。
-严格过滤规则：
-1. 只有同时满足以下全部条件才设 shouldVerify=true：
-   - 与本次会议主题或关注重点直接相关；
-   - 包含需要外部核实的【政策/法规/平台规则】、【报价/税率/市场收费】或【客观专业知识/标准】主张或疑问；
-   - 不在「本场已查证过的问题」列表中（同义重复一律设为 false）。
-2. 以下情况一律设 shouldVerify=false：
-   - 寒暄、客套、设备测试、纯内部排期协调（如“下周三交初稿”“发群里看看”）、纯主观感受；
-   - 不需要外部公开依据就能判断的内部琐事。
+  const hasTopicScope = !!(req.brief?.topic?.trim() || req.brief?.focusPoints?.length);
+  const prompt = `你是会议自动查证的轻量闸门（Gatekeeper）。判断最新这句发言是否包含值得联网核实的外部事实、政策、价格或专业技术主张。
+判断规则：
+1. 只要满足以下条件就设 shouldVerify=true：
+   - 发言包含需要外部核实的【政策/法规/平台规则/合规要求】、【报价/费率/税率/市场价格/收费标准】、【专业技术/产品参数/行业标准/客观事实】或具体的外部数字、日期、机构说法；
+   - 不在「本场已查证过的问题」列表中（同义重复设 false）。
+   ${hasTopicScope ? "- 会议主题和关注重点仅作优先参考，不要因为主题写得宽泛就误杀明确的外部政策、价格或专业事实。" : ""}
+2. 仅以下情况设 shouldVerify=false：
+   - 纯寒暄、客套、设备测试、语气词、纯主观感受；
+   - 纯内部排期/分工琐事（如“下周三交初稿”“发群里看看”）且不涉及任何外部事实、规则或价格。
 3. 若 shouldVerify=true，给出 category（"policy"|"price"|"knowledge"）、简短议题键 topicKey（12字内），以及 1-2 条极简脱敏搜索关键词 queries（严禁包含人名、公司内部代号或整句原话）。
 
 只返回 JSON：
 {"shouldVerify":false,"reason":"原因","category":"policy","topicKey":"","queries":[]}
 
-会议主题：${req.brief.topic}
-关注重点：${req.brief.focusPoints.join("、") || "无"}
+会议主题：${req.brief?.topic?.trim() || "未限定（通用事实/政策/价格/技术查证）"}
+关注重点：${req.brief?.focusPoints?.join("、") || "无（遇到政策、价格、平台规则或专业事实即触发）"}
 本场已查证过的问题：${req.checkedTopics.slice(-20).join("；") || "暂无"}
 最新发言：${req.original}
 ${req.translation ? `译文：${req.translation}` : ""}
@@ -850,10 +848,10 @@ type PlanResult = {
 
 async function planVerification(request: VerifyRequest, depth: VerifyDepth, settings: Settings, signal?: AbortSignal): Promise<PlanResult> {
   const fallbackQuery = sanitizeSearchQuery(request.original || request.translation || "").slice(0, 72);
-  if (request.preplannedCategory && request.preplannedQueries?.length && depth === "weak") {
+  if (request.preplannedCategory && request.preplannedQueries?.length && depth !== "strong") {
     return {
       category: request.preplannedCategory,
-      queries: request.preplannedQueries.map(sanitizeSearchQuery).filter(Boolean).slice(0, 1),
+      queries: request.preplannedQueries.map(sanitizeSearchQuery).filter(Boolean).slice(0, depth === "weak" ? 1 : 2),
       jurisdiction: /\p{Script=Hangul}/u.test(request.original + (request.translation ?? "")) ? "kr" : "global",
     };
   }
@@ -955,16 +953,22 @@ export async function verifyUtterance(
 
   const usedQueries: string[] = [];
   let collected: VerifySource[] = [];
-  for (const query of queriesToRun) {
-    const cleanQ = sanitizeSearchQuery(query);
-    if (!cleanQ) continue;
-    usedQueries.push(cleanQ);
-    const found = await runSearch(cleanQ, plan.category, signal, scope).catch(() => []);
-    collected.push(...found);
-    // Weak tier fast-exit: as soon as 1 authoritative source is found, stop searching immediately.
-    if (depth === "weak" && (plan.category === "policy" ? collected.some((s) => s.official) : collected.length > 0)) {
-      break;
+  const cleanQueries = queriesToRun.map(sanitizeSearchQuery).filter(Boolean);
+  if (depth === "weak") {
+    for (const cleanQ of cleanQueries) {
+      usedQueries.push(cleanQ);
+      const found = await runSearch(cleanQ, plan.category, signal, scope).catch(() => []);
+      collected.push(...found);
+      if (plan.category === "policy" ? collected.some((s) => s.official) : collected.length > 0) {
+        break;
+      }
     }
+  } else {
+    usedQueries.push(...cleanQueries);
+    const batches = await Promise.all(
+      cleanQueries.map((cleanQ) => runSearch(cleanQ, plan.category, signal, scope).catch(() => [])),
+    );
+    for (const found of batches) collected.push(...found);
   }
   collected = dedupeSources(collected);
   const scopeEmpty = !!scope && collected.length === 0;

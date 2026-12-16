@@ -130,15 +130,16 @@ export async function discoverHermesProfiles(homeDir = os.homedir()): Promise<Re
     );
   }
 
-  // 2. OpenRouter from Hermes .env (supports Solar & multi-vendor agents)
+  // 2. OpenRouter from Hermes .env
   if (envVars.OPENROUTER_API_KEY) {
-    const solarModel = defaultModel?.includes("solar") ? defaultModel : "upstage/solar-pro-3:free";
+    const orRef = configYaml.match(/provider:\s*openrouter\s*\r?\n\s*model:\s*([^\r\n#]+)/)?.[1]?.trim().replace(/^(['"])(.*)\1$/, "$2");
+    const openRouterModel = orRef || "openai/gpt-4.1-mini";
     add(
       "hermes-openrouter-solar",
-      `Hermes OpenRouter · ${solarModel}`,
+      `Hermes OpenRouter · ${openRouterModel}`,
       "compatible",
       "https://openrouter.ai/api/v1",
-      solarModel,
+      openRouterModel,
       envVars.OPENROUTER_API_KEY,
       "Hermes .env (OpenRouter)",
     );
@@ -162,12 +163,13 @@ export async function discoverHermesProfiles(homeDir = os.homedir()): Promise<Re
 
   // 4. Google Gemini OpenAI-compatible endpoint from Hermes .env
   if (envVars.GEMINI_API_KEY) {
+    const geminiModel = configYaml.match(/gemini-[a-z0-9.-]+/i)?.[0] || "gemini-2.5-flash";
     add(
       "hermes-gemini",
-      "Hermes Gemini · gemini-2.5-flash",
+      `Hermes Gemini · ${geminiModel}`,
       "compatible",
       "https://generativelanguage.googleapis.com/v1beta/openai",
-      "gemini-2.5-flash",
+      geminiModel,
       envVars.GEMINI_API_KEY,
       "Hermes .env (Gemini)",
     );
@@ -186,34 +188,55 @@ export async function discoverHermesProfiles(homeDir = os.homedir()): Promise<Re
     );
   }
 
-  // 6. Local Magpie Gateway if configured in Hermes config.yaml
+  // 6. Local Magpie Gateway — only add when Magpie actually has enabled models
   const magpieMatch = configYaml.match(/magpie:[\s\S]{0,300}?base_url:\s*(http:\/\/127\.0\.0\.1:\d+\/v1)/);
   const magpieKeyMatch = configYaml.match(/magpie:[\s\S]{0,200}?api_key:\s*([^\r\n]+)/);
   if (magpieMatch?.[1]) {
-    const mKey = magpieKeyMatch?.[1]?.replace(/^(['"])(.*)\1$/, "$2").trim() || "local-hermes";
-    add(
-      "hermes-magpie-local",
-      `Hermes Magpie 本地网关 (${magpieMatch[1]})`,
-      "compatible",
-      magpieMatch[1],
-      defaultModel || "auto",
-      mKey,
-      "Hermes 本地网关",
-    );
+    const mKey = magpieKeyMatch?.[1]?.replace(/^(['"])(.*)\1$/, "$2").trim() || "magpie";
+    try {
+      const mRes = await fetch(`${magpieMatch[1]}/models`, {
+        headers: { Authorization: `Bearer ${mKey}`, "User-Agent": "translate-desktop" },
+        signal: AbortSignal.timeout(1500),
+      });
+      if (mRes.ok) {
+        const payload = await mRes.json() as { data?: { id?: string }[] };
+        const firstModel = payload.data?.map((m) => m.id).find((id): id is string => !!id);
+        if (firstModel) {
+          add(
+            "hermes-magpie-local",
+            `Hermes Magpie 本地网关 · ${firstModel}`,
+            "compatible",
+            magpieMatch[1],
+            firstModel,
+            mKey,
+            "Hermes 本地网关",
+          );
+        }
+      }
+    } catch { /* Magpie not reachable or no models enabled */ }
   }
 
-  // 7. Local Ollama alias if configured
-  if (configYaml.includes("localhost:11434") || configYaml.includes("127.0.0.1:11434")) {
-    add(
-      "hermes-local-ollama",
-      "Hermes 本地 Ollama · qwen3.8:27b",
-      "ollama",
-      "http://127.0.0.1:11434/v1",
-      "qwen3.8:27b",
-      "",
-      "本地 Ollama",
-    );
-  }
+  // 7. Local Ollama — dynamically query actual installed models instead of hardcoding a stale tag
+  try {
+    const oRes = await fetch("http://127.0.0.1:11434/api/tags", { signal: AbortSignal.timeout(1500) });
+    if (oRes.ok) {
+      const data = await oRes.json() as { models?: { name?: string; model?: string }[] };
+      const installed = (data.models ?? []).map((m) => m.name ?? m.model).filter((m): m is string => !!m);
+      if (installed.length > 0) {
+        const modelName = installed[0];
+        const shortLabel = modelName.includes("/") ? modelName.split("/").pop()! : modelName;
+        add(
+          "hermes-local-ollama",
+          `本机 Ollama · ${shortLabel}`,
+          "ollama",
+          "http://127.0.0.1:11434/v1",
+          modelName,
+          "",
+          "本地 Ollama",
+        );
+      }
+    }
+  } catch { /* Ollama not running */ }
 
   return profiles;
 }

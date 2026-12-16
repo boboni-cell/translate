@@ -70,8 +70,8 @@ export function AnswerEntries({ entries, pending }: { entries: Exchange[]; pendi
     {entries.map(({ id, question, answer, error, stopped, complete }) => (
       <article className="conversation-answer" key={id} aria-busy={pending && id === latestId}>
         <strong>{question}</strong>
-        {answer?.ko && <div className="answer-language"><span>韩语</span><p lang="ko">{answer.ko}</p></div>}
         {answer?.zh && <div className="answer-language"><span>中文</span><p lang="zh">{answer.zh}</p></div>}
+        {answer?.ko && <div className="answer-language"><span>韩语</span><p lang="ko">{answer.ko}</p></div>}
         {answer && !answer.ko && !answer.zh && <p>{answer.answer}</p>}
         {answer?.citation && <div className="answer-source">出处：{answer.citation}</div>}
         {answer && !answer.citation && complete && <div className="answer-source" title={answer.source}>来源：{answer.source}</div>}

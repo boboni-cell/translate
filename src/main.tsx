@@ -8,6 +8,7 @@ import {
   ChevronDown,
   CircleHelp,
   Globe2,
+  History,
   Fingerprint,
   FolderOpen,
   FileText,
@@ -52,6 +53,8 @@ import type {
   TranslationMode,
   RecordingReview,
   PureRecordingEntry,
+  SavedSessionSummary,
+  LoadedSessionData,
 } from "../electron/types";
 import { Microphone, microphoneError } from "./audio";
 import "./style.css";
@@ -246,12 +249,17 @@ function App() {
   const [showWorkContext, setShowWorkContext] = useState(false);
   const [showBriefModal, setShowBriefModal] = useState(false);
   const [showGlossaryModal, setShowGlossaryModal] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [savedSessions, setSavedSessions] = useState<SavedSessionSummary[]>([]);
+  const [loadingHistoryId, setLoadingHistoryId] = useState("");
+  const workspaceHydrated = useRef(false);
   const assistant = useAnswerThread(api);
   const [showAssistant, setShowAssistant] = useState(false);
   const [showVerify, setShowVerify] = useState(false);
   const [rightTab, setRightTab] = useState<"verify" | "assistant" | "both">("verify");
   const [verifyCards, setVerifyCards] = useState<VerifyCardItem[]>([]);
   const [verifyDepth, setVerifyDepth] = useState<VerifyDepth>("medium");
+  const [autoVerifyStatus, setAutoVerifyStatus] = useState<{ state: "idle" | "checking" | "skipped" | "error"; text?: string }>({ state: "idle" });
   const [meetingBrief, setMeetingBrief] = useState<MeetingBrief>({
     topic: "",
     focusPoints: [],
@@ -266,7 +274,7 @@ function App() {
     updatedAt: 0,
   });
   const [ourRole, setOurRole] = useState("");
-  const [sessionKey, setSessionKey] = useState(() => crypto.randomUUID());
+  const [sessionKey, setSessionKey] = useState<string>(() => crypto.randomUUID());
   const sessionStartedAt = useRef<number>(0);
   const [exportedFolderPath, setExportedFolderPath] = useState("");
   const [exportingMeeting, setExportingMeeting] = useState(false);
@@ -320,7 +328,98 @@ function App() {
   const busy = state === "connecting" || state === "listening";
   const anyActive = busy || pureRecording;
   const configured = settings?.soniox || settings?.trial;
-  const modalOpen = showSettings || showAISettings || showHelp || showVoiceprint || showWorkContext || showBriefModal || showGlossaryModal || showRecordings || confirmClear;
+  const modalOpen = showSettings || showAISettings || showHelp || showVoiceprint || showWorkContext || showBriefModal || showGlossaryModal || showHistory || showRecordings || confirmClear;
+  useEffect(() => {
+    if (!api) return;
+    void api.listSavedSessions?.().then(setSavedSessions).catch(() => {});
+    void api.getLastWorkspaceState?.().then((saved) => {
+      if (saved) {
+        if (saved.sessionMode === "live" || saved.sessionMode === "record-only") {
+          setSessionMode(saved.sessionMode);
+        }
+        if (saved.sourceLanguage) setSourceLanguage(saved.sourceLanguage);
+        if (saved.sessionKey) setSessionKey(saved.sessionKey);
+        if (saved.startedAt) sessionStartedAt.current = saved.startedAt;
+        if (saved.exportedFolderPath) setExportedFolderPath(saved.exportedFolderPath);
+        if (saved.utterances?.length) {
+          setTurns(saved.utterances.map((u) => ({
+            id: u.id,
+            original: u.original,
+            translation: u.translation,
+            timestamp: u.timestamp,
+            final: true,
+            sourceLanguage: u.sourceLanguage,
+            targetLanguage: u.targetLanguage,
+            speaker: u.speaker,
+            asrFixed: u.asrFixed,
+          })));
+          const names: Record<string, string> = {};
+          for (const u of saved.utterances) {
+            if (u.speakerName) names[u.id] = u.speakerName;
+          }
+          setMatchedTurns(names);
+        }
+        if (saved.cards?.length) {
+          setVerifyCards(saved.cards.map(({ card, followUps }) => ({
+            id: card.id,
+            turnId: card.turnId,
+            timestamp: card.timestamp,
+            triggerOriginal: card.triggerOriginal,
+            triggerTranslation: card.triggerTranslation,
+            pending: false,
+            result: card,
+            unseen: false,
+            followUps: (followUps ?? []).map((f, idx) => ({ id: `${card.id}-fu-${idx}`, ...f })),
+          })));
+          setShowVerify(true);
+        }
+        if (saved.summary?.sections?.length) {
+          setMeetingSummary({ mode: "final", result: saved.summary });
+        }
+      }
+    }).catch(() => {}).finally(() => {
+      workspaceHydrated.current = true;
+    });
+  }, [api]);
+  useEffect(() => {
+    if (showHistory) {
+      void api?.listSavedSessions?.().then(setSavedSessions).catch(() => {});
+    }
+  }, [showHistory, api]);
+  useEffect(() => {
+    if (!api?.saveLastWorkspaceState || !workspaceHydrated.current) return;
+    const timer = setTimeout(() => {
+      const utterances = turns
+        .filter((t) => t.original?.trim())
+        .map((t) => ({
+          id: t.id,
+          original: t.original,
+          translation: t.translation,
+          timestamp: t.timestamp,
+          sourceLanguage: t.sourceLanguage,
+          targetLanguage: t.targetLanguage,
+          speaker: t.speaker,
+          speakerName: matchedTurns[t.id],
+          asrFixed: t.asrFixed,
+        }));
+      const cards = verifyCards
+        .filter((c) => c.result)
+        .map((c) => ({ card: c.result!, followUps: c.followUps ?? [] }));
+      void api.saveLastWorkspaceState?.({
+        version: 1,
+        sessionKey,
+        sessionMode,
+        sourceLanguage,
+        startedAt: sessionStartedAt.current || utterances[0]?.timestamp,
+        exportedFolderPath: exportedFolderPath || undefined,
+        utterances,
+        cards,
+        summary: meetingSummary?.result,
+        savedAt: Date.now(),
+      }).catch(() => {});
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [api, turns, matchedTurns, verifyCards, meetingSummary, sessionMode, sourceLanguage, sessionKey, exportedFolderPath]);
   useEffect(() => {
     if (showRecordings) void api?.recordingHistory?.().then((history) => {
       setRecordingHistory(history);
@@ -638,8 +737,16 @@ function App() {
     const latestTurn = turn ?? turns.filter((item) => item.original).at(-1);
     const latest = typed || latestTurn?.original || interim || segments.at(-1)?.original || "";
     const turnIndex = turn ? turns.findIndex((item) => item.id === turn.id) : -1;
-    const lines = turnIndex >= 0 ? turns.slice(Math.max(0, turnIndex - 5), turnIndex + 1).map(turnText) : transcriptLines().slice(-6);
-    const transcript = lines.join("\n").slice(-5000);
+    const lines = turnIndex >= 0 ? turns.slice(Math.max(0, turnIndex - 29), turnIndex + 1).map(turnText) : transcriptLines().slice(-30);
+    const verifiedNotes = verifyCards
+      .filter((c) => c.result)
+      .slice(-4)
+      .map((c) => `[已查证·${c.result!.status}] ${c.triggerOriginal.slice(0, 60)} => ${c.result!.conclusionZh}`)
+      .join("\n");
+    const transcript = [
+      verifiedNotes ? `【本场已查证结论】\n${verifiedNotes}` : "",
+      lines.join("\n"),
+    ].filter(Boolean).join("\n\n").slice(-14_000);
     const translation = latestTurn?.translation ?? segments.at(-1)?.translation;
     setShowAssistant(true);
     setRightTab("assistant");
@@ -884,9 +991,7 @@ function App() {
     if (
       !api?.gateAutoVerify ||
       sessionMode !== "live" ||
-      !meetingBrief.confirmed ||
-      !meetingBrief.autoVerify ||
-      (!meetingBrief.topic.trim() && !meetingBrief.focusPoints.length)
+      !meetingBrief.autoVerify
     ) {
       return;
     }
@@ -898,6 +1003,7 @@ function App() {
         ? turns.slice(Math.max(0, idx - 2), idx).map((t) => t.original).join("\n")
         : "";
       const speakerLabel = candidate.speaker ? (matchedTurns[candidate.id] ?? "身份未确认") : "身份未确认";
+      setAutoVerifyStatus({ state: "checking", text: "正在评估最新发言是否需要查证…" });
       void api.gateAutoVerify({
         turnId: candidate.id,
         original: candidate.original,
@@ -912,7 +1018,11 @@ function App() {
         },
         checkedTopics: [...checkedAutoTopics.current],
       }).then((gate) => {
-        if (!gate.shouldVerify) return;
+        if (!gate.shouldVerify) {
+          setAutoVerifyStatus({ state: "skipped", text: `最近一句跳过：${gate.reason || "无需联网核实"}` });
+          return;
+        }
+        setAutoVerifyStatus({ state: "idle" });
         if (gate.topicKey) checkedAutoTopics.current.push(gate.topicKey);
         verifySegment(
           { ...candidate, confidence: 1 },
@@ -922,7 +1032,9 @@ function App() {
             preplannedQueries: gate.queries,
           },
         );
-      }).catch(() => {});
+      }).catch((err) => {
+        setAutoVerifyStatus({ state: "error", text: `自动查证异常：${microphoneError(err)}` });
+      });
     }
   }, [turns, sessionMode, meetingBrief, api]);
 
@@ -980,6 +1092,84 @@ function App() {
       setError(microphoneError(err));
     } finally {
       setExportingMeeting(false);
+    }
+  }
+  function applyLoadedSession(loaded: LoadedSessionData) {
+    setSessionMode("live");
+    setSegments([]);
+    setTurns(loaded.utterances.map((u) => ({
+      id: u.id,
+      original: u.original,
+      translation: u.translation,
+      timestamp: u.timestamp,
+      final: true,
+      sourceLanguage: u.sourceLanguage,
+      targetLanguage: u.targetLanguage,
+      speaker: u.speaker,
+      asrFixed: u.asrFixed,
+    })));
+    const names: Record<string, string> = {};
+    for (const u of loaded.utterances) {
+      if (u.speakerName) names[u.id] = u.speakerName;
+    }
+    setMatchedTurns(names);
+    setVerifyCards(loaded.cards.map(({ card, followUps }) => ({
+      id: card.id,
+      turnId: card.turnId,
+      timestamp: card.timestamp,
+      triggerOriginal: card.triggerOriginal,
+      triggerTranslation: card.triggerTranslation,
+      pending: false,
+      result: card,
+      unseen: false,
+      followUps: (followUps ?? []).map((f, idx) => ({ id: `${card.id}-fu-${idx}`, ...f })),
+    })));
+    if (loaded.summary?.sections?.length) {
+      setMeetingSummary({ mode: "final", result: loaded.summary, title: loaded.title });
+    } else {
+      setMeetingSummary(undefined);
+    }
+    if (loaded.cards.length) {
+      setShowVerify(true);
+      setRightTab(showAssistant ? "both" : "verify");
+    } else {
+      setShowVerify(true);
+      setRightTab("both");
+      setShowAssistant(true);
+    }
+    sessionStartedAt.current = loaded.startedAt || Date.now();
+    setExportedFolderPath(loaded.kind === "meeting-folder" ? (loaded.folderPath ?? "") : "");
+    setSessionKey(crypto.randomUUID());
+    setShowHistory(false);
+    setError("");
+  }
+  async function loadHistorySession(item: SavedSessionSummary) {
+    if (!api?.loadSavedSession || loadingHistoryId) return;
+    if (item.kind === "pure-recording" && item.utteranceCount === 0) {
+      setShowHistory(false);
+      setSessionMode("record-only");
+      return;
+    }
+    setLoadingHistoryId(item.id);
+    setError("");
+    try {
+      const loaded = await api.loadSavedSession(item.id);
+      applyLoadedSession(loaded);
+    } catch (err) {
+      setError(microphoneError(err));
+    } finally {
+      setLoadingHistoryId("");
+    }
+  }
+  async function openPureRecordingInWorkspace(entry: PureRecordingEntry) {
+    if (!api?.loadSavedSession) return;
+    const folderName = entry.folderPath.split(/[\\/]/).pop();
+    if (!folderName) return;
+    try {
+      const loaded = await api.loadSavedSession(`pure:${folderName}`);
+      applyLoadedSession(loaded);
+    } catch (err) {
+      setError(microphoneError(err));
     }
   }
   async function clear() {
@@ -1060,6 +1250,7 @@ function App() {
                   setSourceLanguage(next);
                 }}>
                 <option value="bilingual">中韩双向 · 中⇄韩</option>
+                <option value="transcribe">仅转写（同语会议 · 含取证/AI建议）</option>
                 <option value="zh">任意语 → 中文</option>
                 <option value="ko">任意语 → 한국어</option>
                 <option value="en">任意语 → English</option>
@@ -1082,6 +1273,11 @@ function App() {
           </span>
         </div>
         <nav className="topbar-nav" aria-label="工具与设置">
+          <button className="nav-chip" onClick={() => setShowHistory(true)} title="查看并载入历史会议与录音记录">
+            <History size={14} />
+            <span>历史</span>
+            {savedSessions.length > 0 && <span className="chip-meta">{savedSessions.length}</span>}
+          </button>
           <button className={`nav-chip${meetingBrief.confirmed ? " has-active" : ""}`} onClick={() => setShowBriefModal(true)}>
             <Target size={14} />
             <span>会前简报</span>
@@ -1241,25 +1437,18 @@ function App() {
               </>
             )}
             {skin === "lab-log" && <LabClip className="lab-clip-ornament" />}
-            {sessionMode === "record-only" ? (
-              <PureRecordingStudio
-                api={api}
-                recording={pureRecording}
-                seconds={pureSeconds}
-                level={level}
-                entries={pureEntries}
-                progressById={pureMinutesProgress}
-                onEntriesChange={setPureEntries}
-                onViewSummary={(result, title, transcript) => setMeetingSummary({ mode: "final", result, title, transcript })}
-              />
-            ) : (
-            <>
             <div className="column-head">
               <div className="column-title">
-                <span className={`column-dot ${state === "listening" ? "live" : ""}`} />
-                <strong>字幕</strong>
+                <span className={`column-dot ${(sessionMode === "record-only" ? pureRecording : state === "listening") ? "live" : ""}`} />
+                <strong>{sessionMode === "record-only" ? "仅录音" : "字幕"}</strong>
                 <span className="column-sub">
-                  {sourceLanguage === "bilingual" ? "中韩自动互译" : `自动识别语言 · 翻译为${({ zh: "中文", ko: "韩语", en: "英语", ja: "日语" } as const)[sourceLanguage]}`}
+                  {sessionMode === "record-only"
+                    ? "本地录音 · 随时使用查证、AI 建议与纪要"
+                    : sourceLanguage === "bilingual"
+                      ? "中韩自动互译"
+                      : sourceLanguage === "transcribe"
+                        ? "同语实时转写 · 支持取证与 AI 建议"
+                        : `自动识别语言 · 翻译为${({ zh: "中文", ko: "韩语", en: "英语", ja: "日语" } as const)[sourceLanguage]}`}
                 </span>
               </div>
               <div className="session-tools">
@@ -1329,6 +1518,20 @@ function App() {
                 </button>
               </div>
             </div>
+            {sessionMode === "record-only" ? (
+              <PureRecordingStudio
+                api={api}
+                recording={pureRecording}
+                seconds={pureSeconds}
+                level={level}
+                entries={pureEntries}
+                progressById={pureMinutesProgress}
+                onEntriesChange={setPureEntries}
+                onViewSummary={(result, title, transcript) => setMeetingSummary({ mode: "final", result, title, transcript })}
+                onOpenInWorkspace={(entry) => void openPureRecordingInWorkspace(entry)}
+              />
+            ) : (
+            <>
             <div
               className="transcript-scroll" ref={scroll} tabIndex={0} aria-label="字幕时间线"
               onWheel={(event) => {
@@ -1559,6 +1762,21 @@ function App() {
                   ourRole={ourRole}
                   depth={verifyDepth}
                   brief={meetingBrief}
+                  autoVerifyStatus={autoVerifyStatus}
+                  canVerifyLatest={captions.length > 0 || !!interim.trim()}
+                  onVerifyLatest={() => {
+                    const latestSeg = [...captions].reverse().find((seg) => seg.original.trim());
+                    if (latestSeg) {
+                      verifySegment(latestSeg);
+                    } else if (interim.trim()) {
+                      verifySegment({
+                        id: `interim-${Date.now()}`,
+                        original: interim.trim(),
+                        timestamp: Date.now(),
+                        confidence: 1,
+                      });
+                    }
+                  }}
                   onChangeDepth={(nextDepth) => {
                     setVerifyDepth(nextDepth);
                     if (api && settings && !busy) {
@@ -1916,6 +2134,87 @@ function App() {
             applySettings(nextSettings);
           }}
         />
+      )}
+      {showHistory && (
+        <div className="modal-backdrop">
+          <section className="modal wide" role="dialog" aria-modal="true" aria-labelledby="history-title">
+            <button
+              className="modal-close icon-button"
+              aria-label="关闭历史记录"
+              onClick={() => setShowHistory(false)}
+            >
+              <X size={19} />
+            </button>
+            <div className="eyebrow">HISTORY</div>
+            <h2 id="history-title">历史会议与录音记录（{savedSessions.length}）</h2>
+            <p className="modal-note">
+              每次打开应用会自动恢复上次界面；点击下方任意记录即可载入主界面继续查看字幕、联网取证、AI 建议和会议纪要。
+            </p>
+            {savedSessions.length === 0 ? (
+              <div className="pure-empty-list">
+                <p>暂无已保存的会议或录音记录。</p>
+              </div>
+            ) : (
+              <div className="pure-list" style={{ maxHeight: "56vh", overflowY: "auto", marginBottom: 14 }}>
+                {savedSessions.map((item) => {
+                  const dateLabel = new Date(item.createdAt).toLocaleString("zh-CN", { hour12: false });
+                  const kindLabel = item.kind === "meeting-folder" ? "导出会议" : item.kind === "pure-recording" ? "离线录音" : "实时记录";
+                  const durLabel = item.durationSec
+                    ? ` · 时长 ${String(Math.floor(item.durationSec / 60)).padStart(2, "0")}:${String(item.durationSec % 60).padStart(2, "0")}`
+                    : "";
+                  return (
+                    <article key={item.id} className="pure-record-card">
+                      <div className="pure-record-top">
+                        <div className="pure-record-meta">
+                          <strong>{item.title}</strong>
+                          <span>
+                            {dateLabel}{durLabel} · {item.utteranceCount > 0 ? `${item.utteranceCount} 条记录` : "待转写"}
+                            {item.cardCount > 0 ? ` · ${item.cardCount} 张查证卡` : ""}
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                          <span className="v-tag knowledge">{kindLabel}</span>
+                          {item.hasSummary && <span className="v-tag verified">已生成纪要</span>}
+                        </div>
+                      </div>
+                      <div className="pure-record-actions">
+                        <button
+                          type="button"
+                          className="ai-assist-button"
+                          disabled={!!loadingHistoryId || anyActive}
+                          onClick={() => void loadHistorySession(item)}
+                        >
+                          <BrainCircuit size={13} />
+                          <span>
+                            {loadingHistoryId === item.id
+                              ? "载入中…"
+                              : item.kind === "pure-recording" && item.utteranceCount === 0
+                                ? "前往转写 / 生成纪要"
+                                : "载入复盘（含取证 & AI建议）"}
+                          </span>
+                        </button>
+                        {item.folderPath && (
+                          <button
+                            type="button"
+                            className="tool-btn"
+                            onClick={() => void api?.openFolderPath?.(item.folderPath!)}
+                          >
+                            <FolderOpen size={13} />
+                            <span>打开文件夹</span>
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+            <div className="modal-actions">
+              <button onClick={() => void api?.openRecords()}>打开本地记录目录</button>
+              <button className="primary" onClick={() => setShowHistory(false)}>关闭</button>
+            </div>
+          </section>
+        </div>
       )}
       {showHelp && (
         <div className="modal-backdrop">
@@ -2504,7 +2803,7 @@ function SettingsDialog({
               </div>
               <p>
                 可通过本机 Magpie 统一调用所有已登录订阅、API Key 与自动回退路由组（<code>group/...</code>），本机免填 API Key：
-                {magpieInfo.running && magpieInfo.models.length === 0 && "（当前 Magpie 尚未启用模型，请先在 Magpie 添加并开启模型服务商）"}
+                {magpieInfo.running && magpieInfo.models.length === 0 && "（当前 Magpie 所有服务商均已关闭，请在 Magpie 中开启至少一个服务商，或直接选用下方本机 Hermes / Ollama 模型）"}
               </p>
               <div className="hermes-profile-list">
                 <button
