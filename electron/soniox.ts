@@ -8,12 +8,13 @@ export interface SonioxResponse {
 export function sonioxContext(
   role: string,
   terms: string,
-  mode: "bilingual" | "zh" | "ko" | "en" | "ja" = "bilingual",
+  mode: "bilingual" | "transcribe" | "zh" | "ko" | "en" | "ja" = "bilingual",
   customGlossary?: CustomGlossary,
 ) {
   const spellings = new Set<string>();
   const translations = new Map<string, string>();
   const canTranslatePair = (target: string) => {
+    if (mode === "transcribe") return false;
     const hasKorean = /\p{Script=Hangul}/u.test(target);
     return mode === "bilingual" || (mode === "zh" && !hasKorean) || (mode === "ko" && hasKorean);
   };
@@ -53,14 +54,19 @@ export function sonioxContext(
   };
 }
 
-export function sonioxConfig(sampleRate: number, mode: "bilingual" | "zh" | "ko" | "en" | "ja") {
+export function sonioxConfig(sampleRate: number, mode: "bilingual" | "transcribe" | "zh" | "ko" | "en" | "ja") {
   return {
     model: "stt-rt-v6", audio_format: "s16le", sample_rate: sampleRate,
-    num_channels: 1, ...(mode === "bilingual" ? { language_hints: ["ko", "zh"] } : {}),
+    num_channels: 1,
+    ...(mode === "bilingual" ? { language_hints: ["ko", "zh"] } : mode === "transcribe" ? { language_hints: ["zh", "en", "ko"] } : {}),
     enable_language_identification: true, enable_endpoint_detection: true, enable_speaker_diarization: true,
-    translation: mode === "bilingual"
-      ? { type: "two_way", language_a: "ko", language_b: "zh" }
-      : { type: "one_way", target_language: mode },
+    ...(mode === "transcribe"
+      ? {}
+      : {
+          translation: mode === "bilingual"
+            ? { type: "two_way", language_a: "ko", language_b: "zh" }
+            : { type: "one_way", target_language: mode },
+        }),
   };
 }
 

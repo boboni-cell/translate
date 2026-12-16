@@ -77,6 +77,9 @@ export function VerifyPanel({
   ourRole,
   depth,
   brief,
+  autoVerifyStatus,
+  canVerifyLatest,
+  onVerifyLatest,
   onChangeDepth,
   onOpenBrief,
   onToggleAutoVerify,
@@ -92,6 +95,9 @@ export function VerifyPanel({
   ourRole: string;
   depth: VerifyDepth;
   brief?: MeetingBrief;
+  autoVerifyStatus?: { state: "idle" | "checking" | "skipped" | "error"; text?: string };
+  canVerifyLatest?: boolean;
+  onVerifyLatest?: () => void;
   onChangeDepth: (depth: VerifyDepth) => void;
   onOpenBrief: () => void;
   onToggleAutoVerify: (enabled: boolean) => void;
@@ -135,17 +141,33 @@ export function VerifyPanel({
 
           <button
             type="button"
-            className={`verify-auto-pill${brief?.autoVerify && brief?.confirmed ? " on" : ""}`}
-            onClick={() => {
-              if (!brief?.topic && !brief?.confirmed) onOpenBrief();
-              else onToggleAutoVerify(!brief.autoVerify);
-            }}
-            title="仅自动查证与会议主题相关的新问题，闲聊和重复问题跳过"
+            className={`verify-auto-pill${brief?.autoVerify ? " on" : ""}`}
+            onClick={() => onToggleAutoVerify(!brief?.autoVerify)}
+            title="开启后遇到政策、价格、平台规则或专业技术事实时自动联网查证"
           >
             <Zap size={12} />
-            <span>{brief?.autoVerify && brief?.confirmed ? "自动查证中" : "自动查证：关"}</span>
+            <span>{brief?.autoVerify ? "自动查证中" : "自动查证：关"}</span>
           </button>
         </div>
+
+        {(canVerifyLatest || (autoVerifyStatus && autoVerifyStatus.state !== "idle" && autoVerifyStatus.text)) && (
+          <div className="verify-controls-row" style={{ justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
+            {canVerifyLatest && onVerifyLatest && (
+              <button type="button" className="verify-brief-btn confirmed" onClick={onVerifyLatest}>
+                <Search size={12} />
+                <span>立即查证最新发言</span>
+              </button>
+            )}
+            {autoVerifyStatus && autoVerifyStatus.state !== "idle" && autoVerifyStatus.text && (
+              <span
+                className="verify-depth-hint"
+                style={autoVerifyStatus.state === "error" ? { color: "#b42318" } : undefined}
+              >
+                {autoVerifyStatus.text}
+              </span>
+            )}
+          </div>
+        )}
 
         <div className="verify-controls-row">
           <div className="verify-depth-bar" role="group" aria-label="查证深度档位">

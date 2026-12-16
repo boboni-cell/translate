@@ -204,6 +204,56 @@ export async function planPureRecordingMinutes(settings: Settings): Promise<Pure
   };
 }
 
+export async function transcribePureRecording(
+  recordsRoot: string,
+  id: string,
+  speechModelCacheDir: string,
+  onProgress?: (stage: "transcribing" | "summarizing" | "done" | "error", message: string) => void,
+  signal?: AbortSignal,
+): Promise<PureRecordingEntry> {
+  const entry = await findPureRecording(recordsRoot, id);
+  if (entry.transcript?.trim()) return entry;
+
+  const localFfmpeg = await hasLocalFfmpeg();
+  if (!localFfmpeg) {
+    throw new Error("未检测到本机 FFmpeg，无法离线转写录音。请安装 FFmpeg（brew install ffmpeg）后重试。");
+  }
+
+  const controller = new AbortController();
+  const effectiveSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+
+  try {
+    onProgress?.("transcribing", "正在本机离线转写录音（首次可能需下载本地语音模型）…");
+    const chunks: string[] = [];
+    for await (const part of transcribeRecording(entry.audioPath, speechModelCacheDir, effectiveSignal)) {
+      const mm = String(Math.floor(part.offset / 60)).padStart(2, "0");
+      const ss = String(part.offset % 60).padStart(2, "0");
+      if (part.text.trim()) {
+        chunks.push(`[${mm}:${ss}] ${part.text.trim()}`);
+      }
+      onProgress?.("transcribing", `正在本机离线转写录音（已完成 ${mm}:${ss}）…`);
+    }
+    const transcript = chunks.join("\n\n").trim();
+    if (!transcript) {
+      throw new Error("未能从录音中识别出有效语音内容，请确认麦克风录到了清晰声音。");
+    }
+    const transcriptPath = path.join(entry.folderPath, "transcript.txt");
+    const updated: PureRecordingEntry = {
+      ...entry,
+      transcript,
+      transcriptPath,
+    };
+    await writeFile(transcriptPath, transcript, { mode: 0o600 });
+    await writeMetadata(entry.folderPath, updated);
+    onProgress?.("done", "离线转写已完成并保存，可直接进入主界面取证或生成会议纪要。");
+    return updated;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "离线转写失败";
+    onProgress?.("error", message);
+    throw err;
+  }
+}
+
 export async function generatePureRecordingMinutes(
   recordsRoot: string,
   id: string,
@@ -213,42 +263,27 @@ export async function generatePureRecordingMinutes(
   onProgress?: (stage: "transcribing" | "summarizing" | "done" | "error", message: string) => void,
   signal?: AbortSignal,
 ): Promise<PureRecordingEntry> {
-  const entry = await findPureRecording(recordsRoot, id);
+  const initialEntry = await findPureRecording(recordsRoot, id);
   const plan = await planPureRecordingMinutes(settings);
 
-  if (!plan.localTranscriptionAvailable) {
+  if (!initialEntry.transcript?.trim() && !plan.localTranscriptionAvailable) {
     throw new Error("未检测到本机 FFmpeg，无法离线转写录音。请安装 FFmpeg（brew install ffmpeg）后重试。");
   }
   if ((plan.willUploadAudio || plan.willUploadTranscript) && !allowCloudUpload) {
     throw new Error("未获得云端处理确认，已取消生成纪要。");
   }
 
-  const controller = new AbortController();
-  const effectiveSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-
   try {
-    let transcript = entry.transcript?.trim() ?? "";
-    if (!transcript) {
-      onProgress?.("transcribing", "正在本机离线转写录音（首次可能需下载本地语音模型）…");
-      const chunks: string[] = [];
-      for await (const part of transcribeRecording(entry.audioPath, speechModelCacheDir, effectiveSignal)) {
-        const mm = String(Math.floor(part.offset / 60)).padStart(2, "0");
-        const ss = String(part.offset % 60).padStart(2, "0");
-        if (part.text.trim()) {
-          chunks.push(`[${mm}:${ss}] ${part.text.trim()}`);
-        }
-        onProgress?.("transcribing", `正在本机离线转写录音（已完成 ${mm}:${ss}）…`);
-      }
-      transcript = chunks.join("\n\n").trim();
-      if (!transcript) {
-        throw new Error("未能从录音中识别出有效语音内容，请确认麦克风录到了清晰声音。");
-      }
-    }
+    // Always persist transcript to disk before calling AI so an API error never loses transcription work.
+    const entry = initialEntry.transcript?.trim()
+      ? initialEntry
+      : await transcribePureRecording(recordsRoot, id, speechModelCacheDir, onProgress, signal);
+    const transcript = entry.transcript!.trim();
 
     onProgress?.("summarizing", `正在使用 ${settings.aiModel} 生成会议纪要…`);
     const summary = await summarizeMeeting(transcript, "final", settings);
 
-    const transcriptPath = path.join(entry.folderPath, "transcript.txt");
+    const transcriptPath = entry.transcriptPath ?? path.join(entry.folderPath, "transcript.txt");
     const summaryPath = path.join(entry.folderPath, "summary.md");
     const updated: PureRecordingEntry = {
       ...entry,
